@@ -61,6 +61,8 @@ export function diffWorkflow(
     if (before && !prev) out.push({ kind: "add", subject: name, detail: "added to the workflow" });
     if (s.is_entry && !prev?.is_entry) out.push({ kind: "add", subject: name, detail: "new tasks can start here" });
     if (!s.is_entry && prev?.is_entry) out.push({ kind: "remove", subject: name, detail: "new tasks can no longer start here" });
+    if (s.requires_due_date && !prev?.requires_due_date) out.push({ kind: "add", subject: name, detail: "tasks need a due date to move here" });
+    if (!s.requires_due_date && prev?.requires_due_date) out.push({ kind: "remove", subject: name, detail: "tasks no longer need a due date to move here" });
     for (const [field, verb] of [["add_assignees", "assigns"], ["remove_assignees", "unassigns"]] as const) {
       const was = new Set(arr<string>(prev?.[field]));
       const now = new Set(arr<string>(s[field]));

@@ -70,6 +70,7 @@ func main() {
 			cli.LoginCommand(),
 			cli.LogoutCommand(),
 			cli.APICommand(),
+			cli.JiraCommand(),
 		},
 	}
 

@@ -350,7 +350,11 @@ func (h *TaskHandler) gitAutoClose(ctx context.Context, taskID uuid.UUID, baseUR
 	if err != nil || locked.ID != taskID || isClosedStateType(locked.StateType) {
 		return
 	}
-	if err := workflow.CheckTransition(ctx, q, task.ProjectID, taskID, locked.CreatedBy, locked.StateID, target, uuid.Nil); err != nil {
+	err = workflow.CheckTransition(ctx, q, task.ProjectID, taskID, locked.CreatedBy, locked.StateID, target, uuid.Nil)
+	if err == nil {
+		err = workflow.CheckRequiredFields(ctx, q, task.ProjectID, target, locked.DueDate.Valid)
+	}
+	if err != nil {
 		// Release the task's row lock first: recording the failure writes rows that reference it.
 		tx.Rollback(ctx)
 		fail(autoCloseWorkflowMessage(err, locked.StateName, targetState.Name))

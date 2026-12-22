@@ -106,6 +106,30 @@ func CheckEntry(ctx context.Context, q store.Querier, projectID, stateID uuid.UU
 	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("the project workflow does not allow new tasks to start in %q", st.Name)}
 }
 
+// CheckRequiredFields verifies a task may enter stateID: a state that requires a due date
+// turns away a task without one. hasDueDate is the task's due date after the change.
+func CheckRequiredFields(ctx context.Context, q store.Querier, projectID, stateID uuid.UUID, hasDueDate bool) error {
+	if hasDueDate {
+		return nil
+	}
+	on, err := Enabled(ctx, q, projectID)
+	if err != nil || !on {
+		return err
+	}
+	ws, err := q.GetWorkflowState(ctx, stateID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !ws.RequiresDueDate {
+		return nil
+	}
+	st, _ := q.GetProjectStateByID(ctx, stateID)
+	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("add a due date before moving the task to %q", st.Name)}
+}
+
 // AutoAdvance returns the target of stateID's automatic transition when the task
 // has visited every state it requires; ok is false when nothing should happen.
 func AutoAdvance(ctx context.Context, q store.Querier, projectID, taskID, stateID uuid.UUID) (to uuid.UUID, ok bool, err error) {
