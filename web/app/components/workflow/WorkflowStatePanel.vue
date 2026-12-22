@@ -37,6 +37,14 @@ const config = computed(() => props.config);
       </span>
     </label>
 
+    <label class="flex items-start gap-2 text-sm">
+      <Checkbox v-model="config.requires_due_date" :disabled="!editable" class="mt-0.5" />
+      <span>
+        Require due date
+        <span class="block text-xs text-muted-foreground">Tasks need a due date to move here.</span>
+      </span>
+    </label>
+
     <div class="space-y-2">
       <MemberSelector
         v-model="config.add_assignees"
