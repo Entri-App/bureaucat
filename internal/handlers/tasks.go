@@ -620,6 +620,9 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 	if err := workflow.CheckEntry(ctx, h.store, projectID, stateID); err != nil {
 		return workflowHTTPError(err)
 	}
+	if err := workflow.CheckRequiredFields(ctx, h.store, projectID, stateID, req.DueDate != nil); err != nil {
+		return workflowHTTPError(err)
+	}
 
 	priority := int32(0)
 	if req.Priority != nil {
@@ -1049,6 +1052,11 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	}
 	if effectiveStart != nil && effectiveDue != nil && effectiveDue.Before(*effectiveStart) {
 		return echo.NewHTTPError(http.StatusBadRequest, "due date cannot be before start date")
+	}
+	if stateID.Valid && uuid.UUID(stateID.Bytes) != oldTask.StateID {
+		if err := workflow.CheckRequiredFields(ctx, q, projectID, stateID.Bytes, effectiveDue != nil); err != nil {
+			return workflowHTTPError(err)
+		}
 	}
 
 	if err := validateEstimate(req.Estimate.Value); err != nil {

@@ -81,16 +81,17 @@ func (q *Queries) CountVisitedStates(ctx context.Context, arg CountVisitedStates
 }
 
 const createWorkflowState = `-- name: CreateWorkflowState :exec
-INSERT INTO workflow_states (state_id, project_id, is_entry, pos_x, pos_y)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO workflow_states (state_id, project_id, is_entry, pos_x, pos_y, requires_due_date)
+VALUES ($1, $2, $3, $4, $5, $6)
 `
 
 type CreateWorkflowStateParams struct {
-	StateID   uuid.UUID `json:"state_id"`
-	ProjectID uuid.UUID `json:"project_id"`
-	IsEntry   bool      `json:"is_entry"`
-	PosX      float64   `json:"pos_x"`
-	PosY      float64   `json:"pos_y"`
+	StateID         uuid.UUID `json:"state_id"`
+	ProjectID       uuid.UUID `json:"project_id"`
+	IsEntry         bool      `json:"is_entry"`
+	PosX            float64   `json:"pos_x"`
+	PosY            float64   `json:"pos_y"`
+	RequiresDueDate bool      `json:"requires_due_date"`
 }
 
 func (q *Queries) CreateWorkflowState(ctx context.Context, arg CreateWorkflowStateParams) error {
@@ -100,6 +101,7 @@ func (q *Queries) CreateWorkflowState(ctx context.Context, arg CreateWorkflowSta
 		arg.IsEntry,
 		arg.PosX,
 		arg.PosY,
+		arg.RequiresDueDate,
 	)
 	return err
 }
@@ -185,7 +187,7 @@ func (q *Queries) GetProjectWorkflow(ctx context.Context, projectID uuid.UUID) (
 }
 
 const getWorkflowState = `-- name: GetWorkflowState :one
-SELECT state_id, project_id, is_entry, pos_x, pos_y
+SELECT state_id, project_id, is_entry, pos_x, pos_y, requires_due_date
 FROM workflow_states
 WHERE state_id = $1
 `
@@ -199,6 +201,7 @@ func (q *Queries) GetWorkflowState(ctx context.Context, stateID uuid.UUID) (Work
 		&i.IsEntry,
 		&i.PosX,
 		&i.PosY,
+		&i.RequiresDueDate,
 	)
 	return i, err
 }
@@ -373,7 +376,7 @@ func (q *Queries) ListWorkflowStateActions(ctx context.Context, projectID uuid.U
 }
 
 const listWorkflowStates = `-- name: ListWorkflowStates :many
-SELECT state_id, project_id, is_entry, pos_x, pos_y
+SELECT state_id, project_id, is_entry, pos_x, pos_y, requires_due_date
 FROM workflow_states
 WHERE project_id = $1
 `
@@ -393,6 +396,7 @@ func (q *Queries) ListWorkflowStates(ctx context.Context, projectID uuid.UUID) (
 			&i.IsEntry,
 			&i.PosX,
 			&i.PosY,
+			&i.RequiresDueDate,
 		); err != nil {
 			return nil, err
 		}

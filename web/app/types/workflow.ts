@@ -5,6 +5,7 @@ export interface WorkflowStateConfig {
   pos_y: number;
   add_assignees: string[];
   remove_assignees: string[];
+  requires_due_date: boolean;
 }
 
 export interface WorkflowTransitionConfig {
