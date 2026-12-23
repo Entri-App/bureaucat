@@ -986,6 +986,21 @@ func TestTypeChangeWithinSameWorkflowSkipsRequiredFields(t *testing.T) {
 	}
 }
 
+func TestMoveResponseCarriesTaskType(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	dst := newProject(t)
+	var dstBug taskTypeBody
+	env.admin.must(t, http.MethodPost, dst.path("/task-types"), map[string]any{"name": "Bug"}, http.StatusCreated, &dstBug)
+	bug := f.newTask(t, &f.bugType, "Todo")
+
+	var moved typedTask
+	env.admin.must(t, http.MethodPost, f.p.path("/tasks/%d/move", bug.TaskNumber), map[string]string{"target_project_key": dst.Key}, http.StatusOK, &moved)
+	if moved.TaskType == nil || moved.TaskType.ID != dstBug.ID || moved.TaskType.Name != "Bug" {
+		t.Fatalf("move response task_type = %+v, want %s", moved.TaskType, dstBug.ID)
+	}
+}
+
 // duringTx sends req while a transaction made by setup is open on its own connection,
 // and commits that transaction once req has finished or has waited a second for it.
 func duringTx(t *testing.T, setup func(pgx.Tx) error, req func() (int, []byte)) (int, []byte) {

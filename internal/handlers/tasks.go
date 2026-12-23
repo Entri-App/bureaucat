@@ -2792,6 +2792,10 @@ func (h *TaskHandler) MoveTask(c *echo.Context) error {
 	}
 	assignees := h.getTaskAssignees(ctx, task.ID)
 	labels := h.getTaskLabels(ctx, task.ID)
+	taskType, err := taskTypeOf(ctx, h.store, task.ID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task type")
+	}
 
 	return c.JSON(http.StatusOK, TaskResponse{
 		ID:               fullTask.ID,
@@ -2815,6 +2819,7 @@ func (h *TaskHandler) MoveTask(c *echo.Context) error {
 		CreatorAvatarURL: textToStringPtr(fullTask.CreatorAvatarUrl),
 		Assignees:        assignees,
 		Labels:           labels,
+		TaskType:         taskType,
 		SubtaskCount:     int(fullTask.SubtaskCount),
 		CommentCount:     int(fullTask.CommentCount),
 		CreatedAt:        fullTask.CreatedAt.Time,
