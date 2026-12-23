@@ -1,0 +1,383 @@
+//go:build integration
+
+package integration
+
+import (
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/google/uuid"
+)
+
+type workflowSummary struct {
+	ID          uuid.UUID   `json:"id"`
+	Name        string      `json:"name"`
+	IsDefault   bool        `json:"is_default"`
+	Enabled     bool        `json:"enabled"`
+	TaskTypeIDs []uuid.UUID `json:"task_type_ids"`
+	StateCount  int         `json:"state_count"`
+}
+
+type workflowGraphState struct {
+	StateID      uuid.UUID   `json:"state_id"`
+	IsEntry      bool        `json:"is_entry"`
+	AddAssignees []uuid.UUID `json:"add_assignees"`
+}
+
+type workflowGraphTransition struct {
+	FromStateID      uuid.UUID   `json:"from_state_id"`
+	ToStateID        uuid.UUID   `json:"to_state_id"`
+	AllowAssignees   bool        `json:"allow_assignees"`
+	MoverIDs         []uuid.UUID `json:"mover_ids"`
+	IsAuto           bool        `json:"is_auto"`
+	RequiredStateIDs []uuid.UUID `json:"required_state_ids"`
+}
+
+type workflowDetail struct {
+	ID          uuid.UUID                 `json:"id"`
+	Name        string                    `json:"name"`
+	IsDefault   bool                      `json:"is_default"`
+	Enabled     bool                      `json:"enabled"`
+	Configured  bool                      `json:"configured"`
+	TaskTypeIDs []uuid.UUID               `json:"task_type_ids"`
+	States      []workflowGraphState      `json:"states"`
+	Transitions []workflowGraphTransition `json:"transitions"`
+}
+
+// graphKey renders a workflow graph in a stable order, so two graphs compare as strings.
+func (d workflowDetail) graphKey() string {
+	var parts []string
+	for _, s := range d.States {
+		ids := slices.Clone(s.AddAssignees)
+		slices.SortFunc(ids, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
+		parts = append(parts, fmt.Sprintf("S %s entry=%v add=%v", s.StateID, s.IsEntry, ids))
+	}
+	for _, tr := range d.Transitions {
+		req := slices.Clone(tr.RequiredStateIDs)
+		slices.SortFunc(req, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
+		parts = append(parts, fmt.Sprintf("T %s>%s assignees=%v movers=%v auto=%v req=%v",
+			tr.FromStateID, tr.ToStateID, tr.AllowAssignees, tr.MoverIDs, tr.IsAuto, req))
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, "\n")
+}
+
+// stateIDs returns the project's states by name, adding a "Review" state.
+func stateIDs(t *testing.T, p project) map[string]uuid.UUID {
+	t.Helper()
+	env.admin.must(t, http.MethodPost, p.path("/states"), map[string]any{
+		"state_type": "started", "name": "Review", "color": "#123456",
+	}, http.StatusCreated, nil)
+	var states []struct {
+		ID   uuid.UUID `json:"id"`
+		Name string    `json:"name"`
+	}
+	env.admin.must(t, http.MethodGet, p.path("/states"), nil, http.StatusOK, &states)
+	out := map[string]uuid.UUID{}
+	for _, s := range states {
+		out[s.Name] = s.ID
+	}
+	return out
+}
+
+// linearGraph is a workflow body with the given states in order, the first an entry
+// state, and an edge from each to the next.
+func linearGraph(states ...uuid.UUID) map[string]any {
+	var ss, ts []map[string]any
+	for i, id := range states {
+		ss = append(ss, map[string]any{"state_id": id, "is_entry": i == 0})
+		if i > 0 {
+			ts = append(ts, map[string]any{"from_state_id": states[i-1], "to_state_id": id})
+		}
+	}
+	return map[string]any{"states": ss, "transitions": ts}
+}
+
+func listWorkflows(t *testing.T, c *client, p project) []workflowSummary {
+	t.Helper()
+	var out []workflowSummary
+	c.must(t, http.MethodGet, p.path("/workflows"), nil, http.StatusOK, &out)
+	return out
+}
+
+func getWorkflow(t *testing.T, p project, id uuid.UUID) workflowDetail {
+	t.Helper()
+	var d workflowDetail
+	env.admin.must(t, http.MethodGet, p.path("/workflows/%s", id), nil, http.StatusOK, &d)
+	return d
+}
+
+func findWorkflow(t *testing.T, list []workflowSummary, id uuid.UUID) workflowSummary {
+	t.Helper()
+	for _, w := range list {
+		if w.ID == id {
+			return w
+		}
+	}
+	t.Fatalf("workflow %s not in list %+v", id, list)
+	return workflowSummary{}
+}
+
+// expectError asserts the status and that the error message contains want.
+func expectError(t *testing.T, c *client, method, path string, body any, status int, want string) {
+	t.Helper()
+	got, res := c.call(method, path, body)
+	if got != status || !strings.Contains(string(res), want) {
+		t.Fatalf("%s %s: got %d %s, want %d containing %q", method, path, got, res, status, want)
+	}
+}
+
+func TestWorkflowCRUD(t *testing.T) {
+	t.Parallel()
+	p := newProject(t)
+	alice := newUser(t)
+	p.addMember(t, alice, "member")
+	s := stateIDs(t, p)
+
+	if list := listWorkflows(t, alice, p); len(list) != 0 {
+		t.Fatalf("new project lists workflows %+v", list)
+	}
+	alice.expect(t, http.MethodPost, p.path("/workflows"), map[string]any{"name": "Nope"}, http.StatusForbidden)
+
+	bugGraph := map[string]any{
+		"states": []map[string]any{
+			{"state_id": s["Backlog"], "is_entry": true, "add_assignees": []uuid.UUID{alice.User.ID}},
+			{"state_id": s["Todo"]},
+			{"state_id": s["In Progress"]},
+			{"state_id": s["Done"]},
+		},
+		"transitions": []map[string]any{
+			{"from_state_id": s["Backlog"], "to_state_id": s["Todo"], "allow_assignees": true, "mover_ids": []uuid.UUID{alice.User.ID}},
+			{"from_state_id": s["Todo"], "to_state_id": s["In Progress"]},
+			{"from_state_id": s["In Progress"], "to_state_id": s["Done"], "is_auto": true, "required_state_ids": []uuid.UUID{s["Todo"], s["In Progress"]}},
+		},
+	}
+	bug := p.createWorkflow(t, "Bug", bugGraph)
+	bugDetail := getWorkflow(t, p, bug)
+	if bugDetail.Name != "Bug" || !bugDetail.IsDefault || bugDetail.Enabled || len(bugDetail.States) != 4 || len(bugDetail.Transitions) != 3 {
+		t.Fatalf("Bug = %+v", bugDetail)
+	}
+
+	story := p.createWorkflow(t, "Story", nil)
+	if d := getWorkflow(t, p, story); d.IsDefault || d.Name != "Story" || len(d.States) != 0 {
+		t.Fatalf("Story = %+v", d)
+	}
+	expectError(t, env.admin, http.MethodPost, p.path("/workflows"), map[string]any{"name": "Story"}, http.StatusConflict, "Story")
+	env.admin.expect(t, http.MethodPost, p.path("/workflows"), map[string]any{"name": "  "}, http.StatusBadRequest)
+
+	var copied workflowDetail
+	env.admin.must(t, http.MethodPost, p.path("/workflows"), map[string]any{"name": "Bug copy", "copy_from_id": bug}, http.StatusCreated, &copied)
+	if copied.IsDefault || copied.Enabled || copied.Name != "Bug copy" || copied.ID == bug {
+		t.Fatalf("copy = %+v", copied)
+	}
+	if copied.graphKey() != bugDetail.graphKey() {
+		t.Fatalf("copy graph differs:\n%s\nwant\n%s", copied.graphKey(), bugDetail.graphKey())
+	}
+	if got := getWorkflow(t, p, copied.ID); got.graphKey() != bugDetail.graphKey() {
+		t.Fatalf("reloaded copy graph differs:\n%s", got.graphKey())
+	}
+
+	// Renaming through PUT replaces the graph too.
+	body := linearGraph(s["Backlog"], s["Review"], s["Done"])
+	body["name"] = "Feature"
+	var renamed workflowDetail
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s", story), body, http.StatusOK, &renamed)
+	if renamed.Name != "Feature" || len(renamed.States) != 3 || len(renamed.Transitions) != 2 || renamed.IsDefault {
+		t.Fatalf("renamed = %+v", renamed)
+	}
+	alice.expect(t, http.MethodPut, p.path("/workflows/%s", story), body, http.StatusForbidden)
+	expectError(t, env.admin, http.MethodPut, p.path("/workflows/%s", story), map[string]any{"name": "Bug"}, http.StatusConflict, "Bug")
+
+	var bugType taskTypeBody
+	env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": "Bug", "workflow_id": bug}, http.StatusCreated, &bugType)
+
+	list := listWorkflows(t, alice, p)
+	if len(list) != 3 {
+		t.Fatalf("list = %+v", list)
+	}
+	if w := findWorkflow(t, list, bug); !w.IsDefault || w.StateCount != 4 || !slices.Equal(w.TaskTypeIDs, []uuid.UUID{bugType.ID}) {
+		t.Fatalf("Bug in list = %+v", w)
+	}
+	if w := findWorkflow(t, list, story); w.IsDefault || w.Name != "Feature" || w.StateCount != 3 || len(w.TaskTypeIDs) != 0 {
+		t.Fatalf("Feature in list = %+v", w)
+	}
+
+	alice.expect(t, http.MethodPut, p.path("/workflows/%s/default", story), nil, http.StatusForbidden)
+	var def workflowDetail
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/default", story), nil, http.StatusOK, &def)
+	if !def.IsDefault || def.ID != story {
+		t.Fatalf("set default = %+v", def)
+	}
+	list = listWorkflows(t, alice, p)
+	if findWorkflow(t, list, bug).IsDefault || !findWorkflow(t, list, story).IsDefault {
+		t.Fatalf("default not swapped: %+v", list)
+	}
+
+	var enabled workflowDetail
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/enabled", bug), map[string]bool{"enabled": true}, http.StatusOK, &enabled)
+	if !enabled.Enabled || enabled.ID != bug {
+		t.Fatalf("enable = %+v", enabled)
+	}
+	if !findWorkflow(t, listWorkflows(t, alice, p), bug).Enabled {
+		t.Fatal("Bug not enabled in list")
+	}
+
+	// A workflow with no states cannot be enforced.
+	empty := p.createWorkflow(t, "Empty", nil)
+	expectError(t, env.admin, http.MethodPut, p.path("/workflows/%s/enabled", empty), map[string]bool{"enabled": true}, http.StatusBadRequest, "Empty")
+
+	// Any number of concurrent default swaps leaves exactly one default.
+	ids := []uuid.UUID{bug, story, copied.ID, empty}
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(id uuid.UUID) {
+			defer wg.Done()
+			if status, res := env.admin.call(http.MethodPut, p.path("/workflows/%s/default", id), nil); status != http.StatusOK {
+				t.Errorf("concurrent set default: %d %s", status, res)
+			}
+		}(ids[i%len(ids)])
+	}
+	wg.Wait()
+	defaults := 0
+	for _, w := range listWorkflows(t, alice, p) {
+		if w.IsDefault {
+			defaults++
+		}
+	}
+	if defaults != 1 {
+		t.Fatalf("%d defaults after concurrent swaps", defaults)
+	}
+}
+
+func TestWorkflowDeleteAndRemapGuards(t *testing.T) {
+	t.Parallel()
+	p := newProject(t)
+	s := stateIDs(t, p)
+
+	bug := p.createWorkflow(t, "Bug", linearGraph(s["Backlog"], s["Todo"], s["Done"]))
+	story := p.createWorkflow(t, "Story", linearGraph(s["Backlog"], s["Review"], s["Done"]))
+
+	expectError(t, env.admin, http.MethodDelete, p.path("/workflows/%s", bug), nil, http.StatusBadRequest, "choose another default workflow first")
+
+	var bugType, storyType, plainType taskTypeBody
+	env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": "Bug", "workflow_id": bug}, http.StatusCreated, &bugType)
+	env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": "Story", "workflow_id": story}, http.StatusCreated, &storyType)
+	env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": "Chore"}, http.StatusCreated, &plainType)
+
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/default", story), nil, http.StatusOK, nil)
+	expectError(t, env.admin, http.MethodDelete, p.path("/workflows/%s", bug), nil, http.StatusConflict, "1 task type uses this workflow")
+
+	env.admin.createTask(t, p, map[string]any{"task_type_id": storyType.ID.String(), "state_id": s["Review"].String()})
+	env.admin.createTask(t, p, map[string]any{"task_type_id": plainType.ID.String(), "state_id": s["Review"].String()})
+
+	// Story tasks in Review cannot follow the Bug workflow, which has no Review.
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/enabled", bug), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	expectError(t, env.admin, http.MethodPatch, p.path("/task-types/%s", storyType.ID), map[string]any{"workflow_id": bug}, http.StatusConflict, "1 task")
+	expectError(t, env.admin, http.MethodPatch, p.path("/task-types/%s", storyType.ID), map[string]any{"workflow_id": bug}, http.StatusConflict, "Bug")
+	// The same holds for a type that followed the default workflow until now.
+	expectError(t, env.admin, http.MethodPatch, p.path("/task-types/%s", plainType.ID), map[string]any{"workflow_id": bug}, http.StatusConflict, "1 task")
+
+	// A disabled workflow enforces nothing, so the remap goes through.
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/enabled", bug), map[string]bool{"enabled": false}, http.StatusOK, nil)
+	var remapped taskTypeBody
+	env.admin.must(t, http.MethodPatch, p.path("/task-types/%s", storyType.ID), map[string]any{"workflow_id": bug}, http.StatusOK, &remapped)
+	if remapped.WorkflowID == nil || *remapped.WorkflowID != bug {
+		t.Fatalf("remapped = %+v", remapped)
+	}
+
+	// Clearing a type's workflow moves its tasks to the default, which is guarded too.
+	env.admin.must(t, http.MethodPatch, p.path("/task-types/%s", plainType.ID), map[string]any{"workflow_id": story}, http.StatusOK, nil)
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/enabled", bug), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/default", bug), nil, http.StatusOK, nil)
+	expectError(t, env.admin, http.MethodPatch, p.path("/task-types/%s", plainType.ID), map[string]any{"workflow_id": nil}, http.StatusConflict, "1 task")
+	// Story already follows Bug explicitly; following it as the default changes nothing.
+	env.admin.must(t, http.MethodPatch, p.path("/task-types/%s", storyType.ID), map[string]any{"workflow_id": nil}, http.StatusOK, nil)
+
+	// A workflow no type uses can be deleted.
+	spare := p.createWorkflow(t, "Spare", nil)
+	env.admin.expect(t, http.MethodDelete, p.path("/workflows/%s", spare), nil, http.StatusNoContent)
+	env.admin.expect(t, http.MethodGet, p.path("/workflows/%s", spare), nil, http.StatusNotFound)
+	alice := newUser(t)
+	p.addMember(t, alice, "member")
+	alice.expect(t, http.MethodDelete, p.path("/workflows/%s", story), nil, http.StatusForbidden)
+}
+
+func TestOldWorkflowEndpointIsTheDefault(t *testing.T) {
+	t.Parallel()
+	p := newProject(t)
+	s := stateIDs(t, p)
+
+	env.admin.must(t, http.MethodPut, p.path("/workflow"), linearGraph(s["Backlog"], s["Todo"]), http.StatusOK, nil)
+	list := listWorkflows(t, env.admin, p)
+	if len(list) != 1 || !list[0].IsDefault || list[0].Name != "Default" || list[0].StateCount != 2 {
+		t.Fatalf("list after PUT /workflow = %+v", list)
+	}
+
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s", list[0].ID), linearGraph(s["Backlog"], s["Review"], s["Done"]), http.StatusOK, nil)
+	var old workflowDetail
+	env.admin.must(t, http.MethodGet, p.path("/workflow"), nil, http.StatusOK, &old)
+	if !old.Configured || len(old.States) != 3 || len(old.Transitions) != 2 {
+		t.Fatalf("GET /workflow after PUT /workflows/:id = %+v", old)
+	}
+
+	env.admin.must(t, http.MethodPut, p.path("/workflow/enabled"), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	if !listWorkflows(t, env.admin, p)[0].Enabled {
+		t.Fatal("PUT /workflow/enabled did not enable the default")
+	}
+
+	// A new default takes over the old endpoints.
+	other := p.createWorkflow(t, "Other", linearGraph(s["Todo"]))
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/default", other), nil, http.StatusOK, nil)
+	env.admin.must(t, http.MethodGet, p.path("/workflow"), nil, http.StatusOK, &old)
+	if len(old.States) != 1 || old.States[0].StateID != s["Todo"] || old.Enabled {
+		t.Fatalf("GET /workflow after swap = %+v", old)
+	}
+
+	// Concurrent first saves on a project with no workflow create one default.
+	fresh := newProject(t)
+	var freshStates []struct {
+		ID uuid.UUID `json:"id"`
+	}
+	env.admin.must(t, http.MethodGet, fresh.path("/states"), nil, http.StatusOK, &freshStates)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if status, res := env.admin.call(http.MethodPut, fresh.path("/workflow"), linearGraph(freshStates[0].ID)); status != http.StatusOK {
+				t.Errorf("concurrent first save: %d %s", status, res)
+			}
+		}()
+	}
+	wg.Wait()
+	if list := listWorkflows(t, env.admin, fresh); len(list) != 1 || !list[0].IsDefault {
+		t.Fatalf("after concurrent first saves: %+v", list)
+	}
+}
+
+func TestWorkflowFromOtherProject404(t *testing.T) {
+	t.Parallel()
+	p, other := newProject(t), newProject(t)
+	s := stateIDs(t, other)
+	foreign := other.createWorkflow(t, "Foreign", linearGraph(s["Backlog"]))
+	p.createWorkflow(t, "Mine", nil)
+
+	env.admin.expect(t, http.MethodGet, p.path("/workflows/%s", foreign), nil, http.StatusNotFound)
+	env.admin.expect(t, http.MethodPut, p.path("/workflows/%s", foreign), map[string]any{"name": "Taken"}, http.StatusNotFound)
+	env.admin.expect(t, http.MethodPut, p.path("/workflows/%s/enabled", foreign), map[string]bool{"enabled": false}, http.StatusNotFound)
+	env.admin.expect(t, http.MethodPut, p.path("/workflows/%s/default", foreign), nil, http.StatusNotFound)
+	env.admin.expect(t, http.MethodDelete, p.path("/workflows/%s", foreign), nil, http.StatusNotFound)
+	env.admin.expect(t, http.MethodGet, p.path("/workflows/%s", uuid.New()), nil, http.StatusNotFound)
+	env.admin.expect(t, http.MethodGet, p.path("/workflows/not-a-uuid"), nil, http.StatusNotFound)
+	env.admin.expect(t, http.MethodPost, p.path("/workflows"), map[string]any{"name": "Copy", "copy_from_id": foreign}, http.StatusBadRequest)
+	env.admin.expect(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": "X", "workflow_id": foreign}, http.StatusBadRequest)
+
+	if d := getWorkflow(t, other, foreign); d.Name != "Foreign" || !d.IsDefault {
+		t.Fatalf("foreign workflow changed: %+v", d)
+	}
+}

@@ -35,6 +35,28 @@ func (q *Queries) CountTasksOfType(ctx context.Context, taskTypeID pgtype.UUID) 
 	return column_1, err
 }
 
+const countTasksOfTypeOutsideWorkflow = `-- name: CountTasksOfTypeOutsideWorkflow :one
+SELECT COUNT(*)::int FROM tasks t
+WHERE t.task_type_id = $1 AND t.deleted_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM workflow_states ws
+      WHERE ws.workflow_id = $2 AND ws.state_id = t.state_id
+  )
+`
+
+type CountTasksOfTypeOutsideWorkflowParams struct {
+	TaskTypeID pgtype.UUID `json:"task_type_id"`
+	WorkflowID uuid.UUID   `json:"workflow_id"`
+}
+
+// Live tasks of the type whose state the workflow does not use.
+func (q *Queries) CountTasksOfTypeOutsideWorkflow(ctx context.Context, arg CountTasksOfTypeOutsideWorkflowParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countTasksOfTypeOutsideWorkflow, arg.TaskTypeID, arg.WorkflowID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const createTaskType = `-- name: CreateTaskType :one
 INSERT INTO task_types (project_id, name, color, workflow_id, position)
 VALUES ($1, $2, $3, $4, $5)
@@ -116,6 +138,28 @@ type GetTaskTypeByNameParams struct {
 
 func (q *Queries) GetTaskTypeByName(ctx context.Context, arg GetTaskTypeByNameParams) (TaskType, error) {
 	row := q.db.QueryRow(ctx, getTaskTypeByName, arg.ProjectID, arg.Name)
+	var i TaskType
+	err := row.Scan(
+		&i.ID,
+		&i.ProjectID,
+		&i.Name,
+		&i.Color,
+		&i.WorkflowID,
+		&i.Position,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getTaskTypeForUpdate = `-- name: GetTaskTypeForUpdate :one
+SELECT id, project_id, name, color, workflow_id, position, created_at
+FROM task_types
+WHERE id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetTaskTypeForUpdate(ctx context.Context, id uuid.UUID) (TaskType, error) {
+	row := q.db.QueryRow(ctx, getTaskTypeForUpdate, id)
 	var i TaskType
 	err := row.Scan(
 		&i.ID,

@@ -98,6 +98,14 @@ var patRoutes = map[string][]PATNeed{
 	"GET /api/v1/projects/{}/git/settings":       canRead(PATProjectSettings),
 	"PUT /api/v1/projects/{}/git/settings":       canWrite(PATProjectSettings),
 
+	"GET /api/v1/projects/{}/workflows":            canRead(PATProjectSettings),
+	"POST /api/v1/projects/{}/workflows":           canWrite(PATProjectSettings),
+	"GET /api/v1/projects/{}/workflows/{}":         canRead(PATProjectSettings),
+	"PUT /api/v1/projects/{}/workflows/{}":         canWrite(PATProjectSettings),
+	"DELETE /api/v1/projects/{}/workflows/{}":      canWrite(PATProjectSettings),
+	"PUT /api/v1/projects/{}/workflows/{}/enabled": canWrite(PATProjectSettings),
+	"PUT /api/v1/projects/{}/workflows/{}/default": canWrite(PATProjectSettings),
+
 	"GET /api/v1/projects/{}/pages":       canRead(PATPages),
 	"POST /api/v1/projects/{}/pages":      canWrite(PATPages),
 	"GET /api/v1/projects/{}/pages/{}":    canRead(PATPages),

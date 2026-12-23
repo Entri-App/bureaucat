@@ -132,8 +132,80 @@ func (h *ProjectHandler) checkWorkflowInProject(ctx context.Context, projectID u
 		return nil
 	}
 	wf, err := h.store.GetWorkflow(ctx, *id)
-	if err != nil || wf.ProjectID != projectID {
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && wf.ProjectID != projectID) {
 		return echo.NewHTTPError(http.StatusBadRequest, "workflow not in this project")
+	}
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
+	}
+	return nil
+}
+
+// shareDefaultWorkflow share-locks the project's default workflow. Like
+// lockDefaultWorkflow it reads twice, since a default swap committed while the first
+// read waited hides both defaults from it.
+func shareDefaultWorkflow(ctx context.Context, q *store.Queries, projectID uuid.UUID) (store.Workflow, error) {
+	w, err := q.GetDefaultWorkflowForShare(ctx, projectID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		w, err = q.GetDefaultWorkflowForShare(ctx, projectID)
+	}
+	return w, err
+}
+
+// checkTaskTypeRemap refuses pointing tt at target (nil: the project's default
+// workflow) while tasks of the type sit in states that workflow does not use, if it
+// is enabled. It runs in the caller's transaction, with tt row-locked, and
+// share-locks the target so it can't be disabled, deleted or swapped meanwhile.
+func checkTaskTypeRemap(ctx context.Context, q *store.Queries, projectID uuid.UUID, tt store.TaskType, target *uuid.UUID) error {
+	current := pgUUIDToUUIDPtr(tt.WorkflowID)
+	if (current == nil && target == nil) || (current != nil && target != nil && *current == *target) {
+		return nil
+	}
+	fail := echo.NewHTTPError(http.StatusInternalServerError, "failed to update task type")
+	var wf store.Workflow
+	var err error
+	if target != nil {
+		wf, err = q.GetWorkflowForShare(ctx, *target)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return echo.NewHTTPError(http.StatusBadRequest, "workflow not in this project")
+		}
+	} else {
+		wf, err = shareDefaultWorkflow(ctx, q, projectID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+	}
+	if err != nil {
+		return fail
+	}
+	if !wf.Enabled {
+		return nil
+	}
+	// Tasks already follow the target when it is the type's workflow either way.
+	if current != nil && *current == wf.ID {
+		return nil
+	}
+	if current == nil {
+		def, err := shareDefaultWorkflow(ctx, q, projectID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fail
+		}
+		if err == nil && def.ID == wf.ID {
+			return nil
+		}
+	}
+	n, err := q.CountTasksOfTypeOutsideWorkflow(ctx, store.CountTasksOfTypeOutsideWorkflowParams{
+		TaskTypeID: uuidPtrToPgtype(&tt.ID),
+		WorkflowID: wf.ID,
+	})
+	if err != nil {
+		return fail
+	}
+	if n == 1 {
+		return echo.NewHTTPError(http.StatusConflict, fmt.Sprintf("1 task of this type is in a state the %q workflow does not use", wf.Name))
+	}
+	if n > 1 {
+		return echo.NewHTTPError(http.StatusConflict, fmt.Sprintf("%d tasks of this type are in states the %q workflow does not use", n, wf.Name))
 	}
 	return nil
 }
@@ -241,6 +313,9 @@ func (h *ProjectHandler) CreateTaskType(c *echo.Context) error {
 	if isUniqueViolation(err) {
 		return echo.NewHTTPError(http.StatusConflict, "a task type with this name already exists")
 	}
+	if isForeignKeyViolation(err) {
+		return echo.NewHTTPError(http.StatusBadRequest, "workflow not in this project")
+	}
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to create task type")
 	}
@@ -304,7 +379,26 @@ func (h *ProjectHandler) UpdateTaskType(c *echo.Context) error {
 		position = pgtype.Int4{Int32: int32(*req.Position), Valid: true}
 	}
 
-	tt, err := h.store.UpdateTaskType(ctx, store.UpdateTaskTypeParams{
+	fail := echo.NewHTTPError(http.StatusInternalServerError, "failed to update task type")
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		return fail
+	}
+	defer tx.Rollback(ctx)
+	q := store.New(tx)
+	locked, err := q.GetTaskTypeForUpdate(ctx, existing.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return echo.NewHTTPError(http.StatusNotFound, "task type not found")
+	}
+	if err != nil {
+		return fail
+	}
+	if req.WorkflowID.Set {
+		if err := checkTaskTypeRemap(ctx, q, projectID, locked, req.WorkflowID.Value); err != nil {
+			return err
+		}
+	}
+	tt, err := q.UpdateTaskType(ctx, store.UpdateTaskTypeParams{
 		ID:          existing.ID,
 		Name:        stringToPgtypeText(name),
 		Color:       stringToPgtypeText(req.Color),
@@ -315,8 +409,14 @@ func (h *ProjectHandler) UpdateTaskType(c *echo.Context) error {
 	if isUniqueViolation(err) {
 		return echo.NewHTTPError(http.StatusConflict, "a task type with this name already exists")
 	}
+	if isForeignKeyViolation(err) {
+		return echo.NewHTTPError(http.StatusBadRequest, "workflow not in this project")
+	}
 	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to update task type")
+		return fail
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fail
 	}
 	count, err := h.store.CountTasksOfType(ctx, pgtype.UUID{Bytes: tt.ID, Valid: true})
 	if err != nil {
@@ -348,25 +448,53 @@ func (h *ProjectHandler) DeleteTaskType(c *echo.Context) error {
 		return err
 	}
 	ctx := c.Request().Context()
-	count, err := h.store.CountTasksOfType(ctx, pgtype.UUID{Bytes: tt.ID, Valid: true})
+	fail := echo.NewHTTPError(http.StatusInternalServerError, "failed to delete task type")
+	tx, err := h.pool.Begin(ctx)
 	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to delete task type")
+		return fail
+	}
+	defer tx.Rollback(ctx)
+	q := store.New(tx)
+	// The row lock waits out tasks being given the type, so the count holds until commit.
+	if _, err := q.GetTaskTypeForUpdate(ctx, tt.ID); errors.Is(err, pgx.ErrNoRows) {
+		return echo.NewHTTPError(http.StatusNotFound, "task type not found")
+	} else if err != nil {
+		return fail
+	}
+	typeID := pgtype.UUID{Bytes: tt.ID, Valid: true}
+	count, err := q.CountTasksOfType(ctx, typeID)
+	if err != nil {
+		return fail
 	}
 	if count > 0 {
-		noun := "tasks use"
-		if count == 1 {
-			noun = "task uses"
-		}
-		return echo.NewHTTPError(http.StatusConflict, fmt.Sprintf("%d %s this type", count, noun))
+		return tasksUseType(int(count))
 	}
 	// Deleted tasks do not count as users, but their foreign key would block the delete.
-	if err := h.store.ClearTaskTypeOnDeletedTasks(ctx, pgtype.UUID{Bytes: tt.ID, Valid: true}); err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to delete task type")
+	if err := q.ClearTaskTypeOnDeletedTasks(ctx, typeID); err != nil {
+		return fail
 	}
-	if _, err := h.store.DeleteTaskType(ctx, tt.ID); err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to delete task type")
+	if _, err := q.DeleteTaskType(ctx, tt.ID); err != nil {
+		if isForeignKeyViolation(err) {
+			count, cerr := h.store.CountTasksOfType(ctx, typeID)
+			if cerr != nil || count == 0 {
+				return echo.NewHTTPError(http.StatusConflict, "tasks use this type")
+			}
+			return tasksUseType(int(count))
+		}
+		return fail
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fail
 	}
 	return c.NoContent(http.StatusNoContent)
+}
+
+func tasksUseType(count int) error {
+	noun := "tasks use"
+	if count == 1 {
+		noun = "task uses"
+	}
+	return echo.NewHTTPError(http.StatusConflict, fmt.Sprintf("%d %s this type", count, noun))
 }
 
 // typesForTasks batch-loads the task type of each task that has one.

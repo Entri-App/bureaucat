@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const addWorkflowStateAction = `-- name: AddWorkflowStateAction :exec
@@ -66,6 +67,28 @@ func (q *Queries) AddWorkflowTransitionRequirement(ctx context.Context, arg AddW
 	return err
 }
 
+const clearDefaultWorkflow = `-- name: ClearDefaultWorkflow :exec
+UPDATE workflows
+SET is_default = FALSE, updated_at = NOW()
+WHERE project_id = $1 AND is_default
+`
+
+func (q *Queries) ClearDefaultWorkflow(ctx context.Context, projectID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, clearDefaultWorkflow, projectID)
+	return err
+}
+
+const countTaskTypesForWorkflow = `-- name: CountTaskTypesForWorkflow :one
+SELECT COUNT(*)::int FROM task_types WHERE workflow_id = $1
+`
+
+func (q *Queries) CountTaskTypesForWorkflow(ctx context.Context, workflowID pgtype.UUID) (int32, error) {
+	row := q.db.QueryRow(ctx, countTaskTypesForWorkflow, workflowID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countVisitedStates = `-- name: CountVisitedStates :one
 SELECT COUNT(DISTINCT new_value->>'state_id')
 FROM activity_log
@@ -84,6 +107,68 @@ func (q *Queries) CountVisitedStates(ctx context.Context, arg CountVisitedStates
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const countWorkflowStates = `-- name: CountWorkflowStates :one
+SELECT COUNT(*)::int FROM workflow_states WHERE workflow_id = $1
+`
+
+func (q *Queries) CountWorkflowStates(ctx context.Context, workflowID uuid.UUID) (int32, error) {
+	row := q.db.QueryRow(ctx, countWorkflowStates, workflowID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const createDefaultWorkflowIfMissing = `-- name: CreateDefaultWorkflowIfMissing :one
+INSERT INTO workflows (project_id, name, is_default)
+VALUES ($1, 'Default', TRUE)
+ON CONFLICT DO NOTHING
+RETURNING id, project_id, name, is_default, enabled, created_at, updated_at
+`
+
+// The old single-workflow endpoints' first save. No row when a concurrent save won.
+func (q *Queries) CreateDefaultWorkflowIfMissing(ctx context.Context, projectID uuid.UUID) (Workflow, error) {
+	row := q.db.QueryRow(ctx, createDefaultWorkflowIfMissing, projectID)
+	var i Workflow
+	err := row.Scan(
+		&i.ID,
+		&i.ProjectID,
+		&i.Name,
+		&i.IsDefault,
+		&i.Enabled,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const createWorkflow = `-- name: CreateWorkflow :one
+INSERT INTO workflows (project_id, name, is_default)
+VALUES ($1, $2,
+        NOT EXISTS (SELECT 1 FROM workflows w WHERE w.project_id = $1 AND w.is_default))
+RETURNING id, project_id, name, is_default, enabled, created_at, updated_at
+`
+
+type CreateWorkflowParams struct {
+	ProjectID uuid.UUID `json:"project_id"`
+	Name      string    `json:"name"`
+}
+
+// The first workflow of a project becomes its default.
+func (q *Queries) CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) (Workflow, error) {
+	row := q.db.QueryRow(ctx, createWorkflow, arg.ProjectID, arg.Name)
+	var i Workflow
+	err := row.Scan(
+		&i.ID,
+		&i.ProjectID,
+		&i.Name,
+		&i.IsDefault,
+		&i.Enabled,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const createWorkflowState = `-- name: CreateWorkflowState :exec
@@ -148,6 +233,18 @@ func (q *Queries) CreateWorkflowTransition(ctx context.Context, arg CreateWorkfl
 	var id uuid.UUID
 	err := row.Scan(&id)
 	return id, err
+}
+
+const deleteWorkflow = `-- name: DeleteWorkflow :execrows
+DELETE FROM workflows WHERE id = $1
+`
+
+func (q *Queries) DeleteWorkflow(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteWorkflow, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deleteWorkflowStates = `-- name: DeleteWorkflowStates :exec
@@ -215,6 +312,50 @@ func (q *Queries) GetDefaultWorkflow(ctx context.Context, projectID uuid.UUID) (
 	return i, err
 }
 
+const getDefaultWorkflowForShare = `-- name: GetDefaultWorkflowForShare :one
+SELECT id, project_id, name, is_default, enabled, created_at, updated_at
+FROM workflows
+WHERE project_id = $1 AND is_default
+FOR SHARE
+`
+
+func (q *Queries) GetDefaultWorkflowForShare(ctx context.Context, projectID uuid.UUID) (Workflow, error) {
+	row := q.db.QueryRow(ctx, getDefaultWorkflowForShare, projectID)
+	var i Workflow
+	err := row.Scan(
+		&i.ID,
+		&i.ProjectID,
+		&i.Name,
+		&i.IsDefault,
+		&i.Enabled,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getDefaultWorkflowForUpdate = `-- name: GetDefaultWorkflowForUpdate :one
+SELECT id, project_id, name, is_default, enabled, created_at, updated_at
+FROM workflows
+WHERE project_id = $1 AND is_default
+FOR UPDATE
+`
+
+func (q *Queries) GetDefaultWorkflowForUpdate(ctx context.Context, projectID uuid.UUID) (Workflow, error) {
+	row := q.db.QueryRow(ctx, getDefaultWorkflowForUpdate, projectID)
+	var i Workflow
+	err := row.Scan(
+		&i.ID,
+		&i.ProjectID,
+		&i.Name,
+		&i.IsDefault,
+		&i.Enabled,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getTaskRequiredFields = `-- name: GetTaskRequiredFields :one
 SELECT (t.due_date IS NOT NULL)::boolean AS has_due_date,
        (t.estimate IS NOT NULL)::boolean AS has_estimate,
@@ -245,6 +386,51 @@ WHERE id = $1
 
 func (q *Queries) GetWorkflow(ctx context.Context, id uuid.UUID) (Workflow, error) {
 	row := q.db.QueryRow(ctx, getWorkflow, id)
+	var i Workflow
+	err := row.Scan(
+		&i.ID,
+		&i.ProjectID,
+		&i.Name,
+		&i.IsDefault,
+		&i.Enabled,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getWorkflowForShare = `-- name: GetWorkflowForShare :one
+SELECT id, project_id, name, is_default, enabled, created_at, updated_at
+FROM workflows
+WHERE id = $1
+FOR SHARE
+`
+
+// Keeps the workflow from being disabled, deleted or swapped as default until commit.
+func (q *Queries) GetWorkflowForShare(ctx context.Context, id uuid.UUID) (Workflow, error) {
+	row := q.db.QueryRow(ctx, getWorkflowForShare, id)
+	var i Workflow
+	err := row.Scan(
+		&i.ID,
+		&i.ProjectID,
+		&i.Name,
+		&i.IsDefault,
+		&i.Enabled,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getWorkflowForUpdate = `-- name: GetWorkflowForUpdate :one
+SELECT id, project_id, name, is_default, enabled, created_at, updated_at
+FROM workflows
+WHERE id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetWorkflowForUpdate(ctx context.Context, id uuid.UUID) (Workflow, error) {
+	row := q.db.QueryRow(ctx, getWorkflowForUpdate, id)
 	var i Workflow
 	err := row.Scan(
 		&i.ID,
@@ -344,6 +530,32 @@ func (q *Queries) ListStateActions(ctx context.Context, arg ListStateActionsPara
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTaskTypeIDsForWorkflow = `-- name: ListTaskTypeIDsForWorkflow :many
+SELECT id FROM task_types
+WHERE workflow_id = $1
+ORDER BY position, name
+`
+
+func (q *Queries) ListTaskTypeIDsForWorkflow(ctx context.Context, workflowID pgtype.UUID) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listTaskTypeIDsForWorkflow, workflowID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -596,6 +808,110 @@ func (q *Queries) ListWorkflowTransitions(ctx context.Context, workflowID uuid.U
 	return items, nil
 }
 
+const listWorkflows = `-- name: ListWorkflows :many
+SELECT w.id, w.name, w.is_default, w.enabled,
+       COALESCE((SELECT array_agg(tt.id ORDER BY tt.position, tt.name) FROM task_types tt WHERE tt.workflow_id = w.id),
+                '{}')::uuid[] AS task_type_ids,
+       (SELECT COUNT(*) FROM workflow_states ws WHERE ws.workflow_id = w.id)::int AS state_count
+FROM workflows w
+WHERE w.project_id = $1
+ORDER BY w.created_at, w.name
+`
+
+type ListWorkflowsRow struct {
+	ID          uuid.UUID   `json:"id"`
+	Name        string      `json:"name"`
+	IsDefault   bool        `json:"is_default"`
+	Enabled     bool        `json:"enabled"`
+	TaskTypeIds []uuid.UUID `json:"task_type_ids"`
+	StateCount  int32       `json:"state_count"`
+}
+
+func (q *Queries) ListWorkflows(ctx context.Context, projectID uuid.UUID) ([]ListWorkflowsRow, error) {
+	rows, err := q.db.Query(ctx, listWorkflows, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWorkflowsRow{}
+	for rows.Next() {
+		var i ListWorkflowsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.IsDefault,
+			&i.Enabled,
+			&i.TaskTypeIds,
+			&i.StateCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockProjectWorkflows = `-- name: LockProjectWorkflows :many
+SELECT id FROM workflows
+WHERE project_id = $1
+ORDER BY id
+FOR UPDATE
+`
+
+// Row-locks every workflow of the project, in a fixed order, for a default swap.
+func (q *Queries) LockProjectWorkflows(ctx context.Context, projectID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, lockProjectWorkflows, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const renameWorkflow = `-- name: RenameWorkflow :exec
+UPDATE workflows
+SET name = $1, updated_at = NOW()
+WHERE id = $2
+`
+
+type RenameWorkflowParams struct {
+	Name string    `json:"name"`
+	ID   uuid.UUID `json:"id"`
+}
+
+func (q *Queries) RenameWorkflow(ctx context.Context, arg RenameWorkflowParams) error {
+	_, err := q.db.Exec(ctx, renameWorkflow, arg.Name, arg.ID)
+	return err
+}
+
+const setDefaultWorkflow = `-- name: SetDefaultWorkflow :execrows
+UPDATE workflows
+SET is_default = TRUE, updated_at = NOW()
+WHERE id = $1
+`
+
+func (q *Queries) SetDefaultWorkflow(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, setDefaultWorkflow, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setWorkflowEnabled = `-- name: SetWorkflowEnabled :execrows
 UPDATE workflows
 SET enabled = $1, updated_at = NOW()
@@ -615,16 +931,11 @@ func (q *Queries) SetWorkflowEnabled(ctx context.Context, arg SetWorkflowEnabled
 	return result.RowsAffected(), nil
 }
 
-const upsertDefaultWorkflow = `-- name: UpsertDefaultWorkflow :one
-INSERT INTO workflows (project_id, name, is_default)
-VALUES ($1, 'Default', TRUE)
-ON CONFLICT (project_id) WHERE is_default DO UPDATE SET updated_at = NOW()
-RETURNING id
+const touchWorkflow = `-- name: TouchWorkflow :exec
+UPDATE workflows SET updated_at = NOW() WHERE id = $1
 `
 
-func (q *Queries) UpsertDefaultWorkflow(ctx context.Context, projectID uuid.UUID) (uuid.UUID, error) {
-	row := q.db.QueryRow(ctx, upsertDefaultWorkflow, projectID)
-	var id uuid.UUID
-	err := row.Scan(&id)
-	return id, err
+func (q *Queries) TouchWorkflow(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, touchWorkflow, id)
+	return err
 }

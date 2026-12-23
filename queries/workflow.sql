@@ -11,11 +11,92 @@ SELECT id, project_id, name, is_default, enabled, created_at, updated_at
 FROM workflows
 WHERE id = sqlc.arg('id');
 
--- name: UpsertDefaultWorkflow :one
+-- name: GetWorkflowForUpdate :one
+SELECT id, project_id, name, is_default, enabled, created_at, updated_at
+FROM workflows
+WHERE id = sqlc.arg('id')
+FOR UPDATE;
+
+-- name: GetDefaultWorkflowForUpdate :one
+SELECT id, project_id, name, is_default, enabled, created_at, updated_at
+FROM workflows
+WHERE project_id = sqlc.arg('project_id') AND is_default
+FOR UPDATE;
+
+-- name: GetWorkflowForShare :one
+-- Keeps the workflow from being disabled, deleted or swapped as default until commit.
+SELECT id, project_id, name, is_default, enabled, created_at, updated_at
+FROM workflows
+WHERE id = sqlc.arg('id')
+FOR SHARE;
+
+-- name: GetDefaultWorkflowForShare :one
+SELECT id, project_id, name, is_default, enabled, created_at, updated_at
+FROM workflows
+WHERE project_id = sqlc.arg('project_id') AND is_default
+FOR SHARE;
+
+-- name: LockProjectWorkflows :many
+-- Row-locks every workflow of the project, in a fixed order, for a default swap.
+SELECT id FROM workflows
+WHERE project_id = sqlc.arg('project_id')
+ORDER BY id
+FOR UPDATE;
+
+-- name: CreateDefaultWorkflowIfMissing :one
+-- The old single-workflow endpoints' first save. No row when a concurrent save won.
 INSERT INTO workflows (project_id, name, is_default)
 VALUES (sqlc.arg('project_id'), 'Default', TRUE)
-ON CONFLICT (project_id) WHERE is_default DO UPDATE SET updated_at = NOW()
-RETURNING id;
+ON CONFLICT DO NOTHING
+RETURNING id, project_id, name, is_default, enabled, created_at, updated_at;
+
+-- name: CreateWorkflow :one
+-- The first workflow of a project becomes its default.
+INSERT INTO workflows (project_id, name, is_default)
+VALUES (sqlc.arg('project_id'), sqlc.arg('name'),
+        NOT EXISTS (SELECT 1 FROM workflows w WHERE w.project_id = sqlc.arg('project_id') AND w.is_default))
+RETURNING id, project_id, name, is_default, enabled, created_at, updated_at;
+
+-- name: RenameWorkflow :exec
+UPDATE workflows
+SET name = sqlc.arg('name'), updated_at = NOW()
+WHERE id = sqlc.arg('id');
+
+-- name: TouchWorkflow :exec
+UPDATE workflows SET updated_at = NOW() WHERE id = sqlc.arg('id');
+
+-- name: ListWorkflows :many
+SELECT w.id, w.name, w.is_default, w.enabled,
+       COALESCE((SELECT array_agg(tt.id ORDER BY tt.position, tt.name) FROM task_types tt WHERE tt.workflow_id = w.id),
+                '{}')::uuid[] AS task_type_ids,
+       (SELECT COUNT(*) FROM workflow_states ws WHERE ws.workflow_id = w.id)::int AS state_count
+FROM workflows w
+WHERE w.project_id = sqlc.arg('project_id')
+ORDER BY w.created_at, w.name;
+
+-- name: ListTaskTypeIDsForWorkflow :many
+SELECT id FROM task_types
+WHERE workflow_id = sqlc.arg('workflow_id')
+ORDER BY position, name;
+
+-- name: ClearDefaultWorkflow :exec
+UPDATE workflows
+SET is_default = FALSE, updated_at = NOW()
+WHERE project_id = sqlc.arg('project_id') AND is_default;
+
+-- name: SetDefaultWorkflow :execrows
+UPDATE workflows
+SET is_default = TRUE, updated_at = NOW()
+WHERE id = sqlc.arg('id');
+
+-- name: DeleteWorkflow :execrows
+DELETE FROM workflows WHERE id = sqlc.arg('id');
+
+-- name: CountTaskTypesForWorkflow :one
+SELECT COUNT(*)::int FROM task_types WHERE workflow_id = sqlc.arg('workflow_id');
+
+-- name: CountWorkflowStates :one
+SELECT COUNT(*)::int FROM workflow_states WHERE workflow_id = sqlc.arg('workflow_id');
 
 -- name: SetWorkflowEnabled :execrows
 UPDATE workflows

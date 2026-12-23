@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/labstack/echo/v5"
 
 	"bureaucat/internal/auth"
@@ -20,12 +21,14 @@ import (
 // ProjectHandler handles project-related endpoints.
 type ProjectHandler struct {
 	store store.Querier
+	pool  *pgxpool.Pool
 }
 
 // NewProjectHandler creates a new project handler.
-func NewProjectHandler(store store.Querier) *ProjectHandler {
+func NewProjectHandler(store store.Querier, pool *pgxpool.Pool) *ProjectHandler {
 	return &ProjectHandler{
 		store: store,
+		pool:  pool,
 	}
 }
 

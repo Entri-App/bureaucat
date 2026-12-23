@@ -322,3 +322,17 @@ func eventually(t *testing.T, timeout time.Duration, what string, cond func() bo
 		time.Sleep(100 * time.Millisecond)
 	}
 }
+
+// createWorkflow adds a workflow named name to p and, when body is non-nil, saves
+// body (a SaveWorkflowRequest) as its graph. It returns the workflow's id.
+func (p *project) createWorkflow(t *testing.T, name string, body map[string]any) uuid.UUID {
+	t.Helper()
+	var wf struct {
+		ID uuid.UUID `json:"id"`
+	}
+	env.admin.must(t, http.MethodPost, p.path("/workflows"), map[string]any{"name": name}, http.StatusCreated, &wf)
+	if body != nil {
+		env.admin.must(t, http.MethodPut, p.path("/workflows/%s", wf.ID), body, http.StatusOK, nil)
+	}
+	return wf.ID
+}
