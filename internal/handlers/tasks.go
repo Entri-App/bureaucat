@@ -621,7 +621,12 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 	if err := workflow.CheckEntry(ctx, h.store, projectID, stateID); err != nil {
 		return workflowHTTPError(err)
 	}
-	has := workflow.TaskFields{DueDate: req.DueDate != nil, Assignee: len(req.Assignees) > 0, Estimate: req.Estimate != nil}
+	has := workflow.TaskFields{DueDate: req.DueDate != nil, Estimate: req.Estimate != nil}
+	for _, s := range req.Assignees {
+		if id, err := uuid.Parse(s); err == nil {
+			has.Assignees = append(has.Assignees, id)
+		}
+	}
 	if err := workflow.CheckRequiredFields(ctx, h.store, projectID, stateID, has); err != nil {
 		return workflowHTTPError(err)
 	}
@@ -1217,6 +1222,9 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	if stateChanged {
 		h.applyWorkflowOnEnter(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
 		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
+	} else if req.DueDate.Set || req.Estimate.Set {
+		// An automatic move held back for a missing due date or estimate can go ahead now.
+		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
 	}
 
 	notifyMentions(ctx, h.notificationService, h.store, mentioned, userID, projectKey, taskNum, task.Title, requestBaseURL(c))
@@ -1750,6 +1758,8 @@ func (h *TaskHandler) AddAssignee(c *echo.Context) error {
 	}
 
 	h.notifyAssigned(ctx, requestBaseURL(c), userID, assigneeID, c.Request().Header.Get(auth.HeaderProjectKey), taskNum, task.Title)
+	// An automatic move held back for a missing assignee can go ahead now.
+	h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, c.Request().Header.Get(auth.HeaderProjectKey), task.ID, taskNum, task.Title, task.StateID, userID)
 
 	return c.JSON(http.StatusCreated, map[string]string{"message": "assignee added"})
 }
@@ -2314,8 +2324,20 @@ func (h *TaskHandler) moveTaskTx(ctx context.Context, task store.GetTaskByProjec
 		return 0, err
 	}
 
+	// The destination's workflow holds moved tasks to the fields their new state requires.
+	checkRequired := func(row store.MoveTaskRow) error {
+		has, err := workflow.CurrentTaskFields(ctx, q, row.ID)
+		if err != nil {
+			return err
+		}
+		return workflow.CheckRequiredFields(ctx, q, dest.ID, row.StateID, has)
+	}
+
 	parent, newState, err := h.moveOneWithinTx(ctx, q, task.ID, task.StateName, dest, entry, actorID)
 	if err != nil {
+		return 0, err
+	}
+	if err := checkRequired(parent); err != nil {
 		return 0, err
 	}
 	newNumber := parent.TaskNumber
@@ -2331,6 +2353,13 @@ func (h *TaskHandler) moveTaskTx(ctx context.Context, task store.GetTaskByProjec
 	for _, child := range children {
 		moved, newState, err := h.moveOneWithinTx(ctx, q, child.ID, child.StateName, dest, entry, actorID)
 		if err != nil {
+			return 0, err
+		}
+		if err := checkRequired(moved); err != nil {
+			var wfErr *workflow.Error
+			if errors.As(err, &wfErr) {
+				return 0, &workflow.Error{Status: wfErr.Status, Message: "subtask " + task.ProjectKey + "-" + strconv.Itoa(int(child.TaskNumber)) + ": " + wfErr.Message}
+			}
 			return 0, err
 		}
 		entered = append(entered, movedTask{row: moved, oldNumber: child.TaskNumber, oldStateID: child.StateID, oldState: child.StateName, newState: newState})

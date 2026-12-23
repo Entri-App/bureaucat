@@ -194,22 +194,22 @@ func (q *Queries) GetProjectWorkflow(ctx context.Context, projectID uuid.UUID) (
 const getTaskRequiredFields = `-- name: GetTaskRequiredFields :one
 SELECT (t.due_date IS NOT NULL)::boolean AS has_due_date,
        (t.estimate IS NOT NULL)::boolean AS has_estimate,
-       EXISTS (SELECT 1 FROM task_assignees ta WHERE ta.task_id = t.id)::boolean AS has_assignee
+       ARRAY(SELECT ta.user_id FROM task_assignees ta WHERE ta.task_id = t.id)::uuid[] AS assignee_ids
 FROM tasks t
 WHERE t.id = $1
 `
 
 type GetTaskRequiredFieldsRow struct {
-	HasDueDate  bool `json:"has_due_date"`
-	HasEstimate bool `json:"has_estimate"`
-	HasAssignee bool `json:"has_assignee"`
+	HasDueDate  bool        `json:"has_due_date"`
+	HasEstimate bool        `json:"has_estimate"`
+	AssigneeIds []uuid.UUID `json:"assignee_ids"`
 }
 
 // Which of the fields a workflow state can require the task has now.
 func (q *Queries) GetTaskRequiredFields(ctx context.Context, id uuid.UUID) (GetTaskRequiredFieldsRow, error) {
 	row := q.db.QueryRow(ctx, getTaskRequiredFields, id)
 	var i GetTaskRequiredFieldsRow
-	err := row.Scan(&i.HasDueDate, &i.HasEstimate, &i.HasAssignee)
+	err := row.Scan(&i.HasDueDate, &i.HasEstimate, &i.AssigneeIds)
 	return i, err
 }
 

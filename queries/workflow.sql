@@ -37,7 +37,7 @@ VALUES (sqlc.arg('state_id'), sqlc.arg('project_id'), sqlc.arg('is_entry'), sqlc
 -- Which of the fields a workflow state can require the task has now.
 SELECT (t.due_date IS NOT NULL)::boolean AS has_due_date,
        (t.estimate IS NOT NULL)::boolean AS has_estimate,
-       EXISTS (SELECT 1 FROM task_assignees ta WHERE ta.task_id = t.id)::boolean AS has_assignee
+       ARRAY(SELECT ta.user_id FROM task_assignees ta WHERE ta.task_id = t.id)::uuid[] AS assignee_ids
 FROM tasks t
 WHERE t.id = $1;
 

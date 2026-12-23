@@ -211,3 +211,80 @@ func TestWorkflowStateRequiresAssigneeAndEstimate(t *testing.T) {
 		t.Fatalf("auto-advance moved a task without an assignee or estimate into %s", got.StateID)
 	}
 }
+
+// TestRequiredFieldsAcrossPathsAndActions covers the other ways into a state that
+// requires fields: a cross-project move, a state that assigns on entry, and an
+// automatic move held back until the fields are added.
+func TestRequiredFieldsAcrossPathsAndActions(t *testing.T) {
+	t.Parallel()
+	statesOf := func(p project) (a, b, c uuid.UUID) {
+		var states []struct {
+			ID uuid.UUID `json:"id"`
+		}
+		env.admin.must(t, http.MethodGet, p.path("/states"), nil, http.StatusOK, &states)
+		if len(states) < 3 {
+			t.Fatalf("need 3 states, project has %d", len(states))
+		}
+		return states[0].ID, states[1].ID, states[2].ID
+	}
+	enable := func(p project, graph map[string]any) {
+		env.admin.must(t, http.MethodPut, p.path("/workflow"), graph, http.StatusOK, nil)
+		env.admin.must(t, http.MethodPut, p.path("/workflow/enabled"), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	}
+
+	// A task moved into a project lands in its entry state, which may require a due date.
+	from, to := newProject(t), newProject(t)
+	toEntry, _, _ := statesOf(to)
+	enable(to, map[string]any{"states": []map[string]any{{"state_id": toEntry, "is_entry": true, "requires_due_date": true}}, "transitions": []map[string]any{}})
+	bare := env.admin.createTask(t, from, map[string]any{})
+	env.admin.expect(t, http.MethodPost, from.path("/tasks/%d/move", bare.TaskNumber), map[string]string{"target_project_key": to.Key}, http.StatusUnprocessableEntity)
+	dated := env.admin.createTask(t, from, map[string]any{"due_date": time.Now().Add(48 * time.Hour)})
+	env.admin.expect(t, http.MethodPost, from.path("/tasks/%d/move", dated.TaskNumber), map[string]string{"target_project_key": to.Key}, http.StatusOK)
+
+	// A state that assigns someone on entry gives the task the assignee it requires,
+	// and one that unassigns the only assignee takes it away.
+	p := newProject(t)
+	entry, review, done := statesOf(p)
+	enable(p, map[string]any{
+		"states": []map[string]any{
+			{"state_id": entry, "is_entry": true},
+			{"state_id": review, "requires_assignee": true, "add_assignees": []uuid.UUID{env.admin.User.ID}},
+			{"state_id": done, "requires_assignee": true, "requires_estimate": true, "remove_assignees": []uuid.UUID{env.admin.User.ID}},
+		},
+		"transitions": []map[string]any{
+			{"from_state_id": entry, "to_state_id": review},
+			{"from_state_id": review, "to_state_id": done},
+		},
+	})
+	tk := env.admin.createTask(t, p, map[string]any{"state_id": entry})
+	env.admin.expect(t, http.MethodPatch, p.path("/tasks/%d", tk.TaskNumber), map[string]any{"state_id": review}, http.StatusOK)
+	if got := env.admin.getTask(t, p, tk.TaskNumber); len(got.Assignees) != 1 {
+		t.Fatalf("entering review should assign the admin, assignees = %+v", got.Assignees)
+	}
+	env.admin.expect(t, http.MethodPatch, p.path("/tasks/%d", tk.TaskNumber), map[string]any{"state_id": done, "estimate": 2}, http.StatusUnprocessableEntity)
+
+	// An automatic move held back for missing fields goes ahead once they are added.
+	q := newProject(t)
+	qEntry, qReview, qDone := statesOf(q)
+	enable(q, map[string]any{
+		"states": []map[string]any{
+			{"state_id": qEntry, "is_entry": true},
+			{"state_id": qReview},
+			{"state_id": qDone, "requires_assignee": true, "requires_estimate": true},
+		},
+		"transitions": []map[string]any{
+			{"from_state_id": qEntry, "to_state_id": qReview},
+			{"from_state_id": qReview, "to_state_id": qDone, "is_auto": true, "required_state_ids": []uuid.UUID{qEntry, qReview}},
+		},
+	})
+	held := env.admin.createTask(t, q, map[string]any{"state_id": qEntry})
+	env.admin.expect(t, http.MethodPatch, q.path("/tasks/%d", held.TaskNumber), map[string]any{"state_id": qReview}, http.StatusOK)
+	env.admin.expect(t, http.MethodPatch, q.path("/tasks/%d", held.TaskNumber), map[string]any{"estimate": 3}, http.StatusOK)
+	if got := env.admin.getTask(t, q, held.TaskNumber); got.StateID != qReview {
+		t.Fatalf("moved on without an assignee, into %s", got.StateID)
+	}
+	env.admin.must(t, http.MethodPost, q.path("/tasks/%d/assignees", held.TaskNumber), map[string]any{"user_id": env.admin.User.ID}, http.StatusCreated, nil)
+	if got := env.admin.getTask(t, q, held.TaskNumber); got.StateID != qDone {
+		t.Fatalf("held task should move on once it has an assignee and an estimate, is in %s", got.StateID)
+	}
+}
