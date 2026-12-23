@@ -852,3 +852,75 @@ func TestTypeChangeWithinSameWorkflowKeepsState(t *testing.T) {
 	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": second.ID}, http.StatusOK)
 	f.expectState(t, story.TaskNumber, "Review")
 }
+
+// TestRequiredFieldsFollowTheTasksWorkflow checks that the ways into a state that
+// requires fields use the workflow of the task's type, not the project's default
+// (left unconfigured here, so it would let everything through).
+func TestRequiredFieldsFollowTheTasksWorkflow(t *testing.T) {
+	t.Parallel()
+	// Story: Todo→Review, then on to Done by itself once the task has a due date and an assignee.
+	f := newTypedFixture(t, func(s map[string]uuid.UUID) map[string]any {
+		return map[string]any{
+			"states": []map[string]any{
+				{"state_id": s["Todo"], "is_entry": true},
+				{"state_id": s["Review"]},
+				{"state_id": s["Done"], "requires_due_date": true, "requires_assignee": true},
+			},
+			"transitions": []map[string]any{
+				{"from_state_id": s["Todo"], "to_state_id": s["Review"]},
+				{"from_state_id": s["Review"], "to_state_id": s["Done"], "is_auto": true, "required_state_ids": []uuid.UUID{s["Todo"], s["Review"]}},
+			},
+		}
+	}, nil)
+	due := time.Now().Add(72 * time.Hour)
+
+	// The automatic move waits for both fields, whichever comes last.
+	assignedLast := f.newTask(t, &f.storyType, "Todo")
+	datedLast := f.newTask(t, &f.storyType, "Todo")
+	for _, tk := range []task{assignedLast, datedLast} {
+		env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", tk.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+		f.expectState(t, tk.TaskNumber, "Review")
+	}
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", assignedLast.TaskNumber), map[string]any{"due_date": due}, http.StatusOK)
+	f.expectState(t, assignedLast.TaskNumber, "Review")
+	env.admin.must(t, http.MethodPost, f.p.path("/tasks/%d/assignees", assignedLast.TaskNumber), map[string]any{"user_id": env.admin.User.ID}, http.StatusCreated, nil)
+	f.expectState(t, assignedLast.TaskNumber, "Done")
+
+	env.admin.must(t, http.MethodPost, f.p.path("/tasks/%d/assignees", datedLast.TaskNumber), map[string]any{"user_id": env.admin.User.ID}, http.StatusCreated, nil)
+	f.expectState(t, datedLast.TaskNumber, "Review")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", datedLast.TaskNumber), map[string]any{"due_date": due}, http.StatusOK)
+	f.expectState(t, datedLast.TaskNumber, "Done")
+
+	// A move lands a task in the start state of its type's workflow in the target
+	// project, and that state's required fields apply; untyped tasks follow the
+	// target's unconfigured default.
+	dst := newTypedFixture(t, nil, func(s map[string]uuid.UUID) map[string]any {
+		return map[string]any{
+			"states":      []map[string]any{{"state_id": s["Todo"], "is_entry": true, "requires_due_date": true}},
+			"transitions": []map[string]any{},
+		}
+	})
+	bug := env.admin.createTask(t, f.p, map[string]any{"title": "bug", "task_type_id": f.bugType.ID.String()})
+	expectError(t, env.admin, http.MethodPost, f.p.path("/tasks/%d/move", bug.TaskNumber), map[string]string{"target_project_key": dst.p.Key},
+		http.StatusUnprocessableEntity, "add a due date")
+	untyped := env.admin.createTask(t, f.p, map[string]any{"title": "untyped"})
+	env.admin.expect(t, http.MethodPost, f.p.path("/tasks/%d/move", untyped.TaskNumber), map[string]string{"target_project_key": dst.p.Key}, http.StatusOK)
+
+	// A type change that keeps the state runs no on-enter actions, so a start state
+	// that assigns on entry does not stand in for the assignee it requires.
+	g := newTypedFixture(t, nil, func(s map[string]uuid.UUID) map[string]any {
+		return map[string]any{
+			"states": []map[string]any{
+				{"state_id": s["Todo"], "is_entry": true, "requires_assignee": true, "add_assignees": []uuid.UUID{env.admin.User.ID}},
+			},
+			"transitions": []map[string]any{},
+		}
+	})
+	story := g.newTask(t, &g.storyType, "Todo")
+	expectError(t, env.admin, http.MethodPatch, g.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": g.bugType.ID},
+		http.StatusUnprocessableEntity, "add an assignee")
+	env.admin.must(t, http.MethodPost, g.p.path("/tasks/%d/assignees", story.TaskNumber), map[string]any{"user_id": env.admin.User.ID}, http.StatusCreated, nil)
+	env.admin.expect(t, http.MethodPatch, g.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": g.bugType.ID}, http.StatusOK)
+	// Created straight into that state, the on-enter action counts.
+	g.newTask(t, &g.bugType, "Todo")
+}

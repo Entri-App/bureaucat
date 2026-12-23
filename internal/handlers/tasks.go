@@ -1198,6 +1198,8 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		if req.Estimate.Set {
 			has.Estimate = req.Estimate.Value != nil
 		}
+		// A type change that keeps the state runs no on-enter actions (see below).
+		has.StaysInState = !stateChanged
 		if err := workflow.CheckRequiredFields(ctx, q, wf, newStateID, has); err != nil {
 			return workflowHTTPError(err)
 		}

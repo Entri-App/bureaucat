@@ -169,6 +169,10 @@ func CheckTypeChange(ctx context.Context, q store.Querier, wf Workflow, stateID 
 type TaskFields struct {
 	DueDate, Estimate bool
 	Assignees         []uuid.UUID
+	// StaysInState is set when the task is already in the state and stays there (a
+	// type change that keeps the state): the state's on-enter actions do not run then,
+	// so only the task's own assignees count.
+	StaysInState bool
 }
 
 // CurrentTaskFields reads which required fields the task has now.
@@ -183,7 +187,8 @@ func CurrentTaskFields(ctx context.Context, q store.Querier, taskID uuid.UUID) (
 // CheckRequiredFields verifies a task may enter stateID: a state that requires a due
 // date, an assignee or an estimate turns away a task missing any of them. The state's
 // own on-enter actions count, as ApplyOnEnter will run them: one that assigns someone
-// gives the task an assignee, and one that unassigns everyone leaves it without.
+// gives the task an assignee, and one that unassigns everyone leaves it without. They
+// do not count when has.StaysInState.
 func CheckRequiredFields(ctx context.Context, q store.Querier, wf Workflow, stateID uuid.UUID, has TaskFields) error {
 	if wf.ID == uuid.Nil || !wf.Enabled {
 		return nil
@@ -200,9 +205,11 @@ func CheckRequiredFields(ctx context.Context, q store.Querier, wf Workflow, stat
 		missing = append(missing, "a due date")
 	}
 	if ws.RequiresAssignee {
-		assigned, err := assignedAfterEntry(ctx, q, wf, stateID, has.Assignees)
-		if err != nil {
-			return err
+		assigned := len(has.Assignees) > 0
+		if !has.StaysInState {
+			if assigned, err = assignedAfterEntry(ctx, q, wf, stateID, has.Assignees); err != nil {
+				return err
+			}
 		}
 		if !assigned {
 			missing = append(missing, "an assignee")
