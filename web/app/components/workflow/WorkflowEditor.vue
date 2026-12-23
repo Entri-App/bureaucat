@@ -25,7 +25,7 @@ const props = defineProps<{
   members: ProjectMember[];
 }>();
 
-const { summaries, getWorkflowDetail, saveWorkflowById, setEnabledById } = useWorkflow();
+const { summaries, listWorkflows, getWorkflowDetail, saveWorkflowById, setEnabledById } = useWorkflow();
 const isDesktop = useMediaQuery("(min-width: 768px)");
 const editable = computed(() => isDesktop.value);
 
@@ -126,6 +126,9 @@ async function load(silent = false) {
   loading.value = false;
   if (!res.success || !res.data) {
     if (!silent) toast.error(res.error || "Failed to load workflow");
+    // If it was deleted elsewhere, the fresh list drops it and the page falls back to the default.
+    // Refreshing the list never triggers another load, so this can't loop.
+    void listWorkflows(props.projectKey, true);
     return;
   }
   if (silent && (dirty.value || saving.value)) return;
