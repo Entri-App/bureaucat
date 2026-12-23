@@ -814,6 +814,9 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		if err == nil {
 			break
 		}
+		if violatesConstraint(err, taskTypeFKey) {
+			return taskTypeDeleted()
+		}
 		if !isUniqueViolation(err) || attempt >= 9 {
 			log.Printf("tasks: failed to create task in project %s: %v", projectKey, err)
 			return echo.NewHTTPError(http.StatusInternalServerError, "failed to create task")
@@ -1176,6 +1179,9 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		SetTaskType:     req.TaskTypeID.Set,
 		TaskTypeID:      uuidPtrToPgtype(req.TaskTypeID.Value),
 	})
+	if violatesConstraint(err, taskTypeFKey) {
+		return taskTypeDeleted()
+	}
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to update task")
 	}

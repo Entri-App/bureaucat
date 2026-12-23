@@ -78,6 +78,31 @@ func (q *Queries) ClearDefaultWorkflow(ctx context.Context, projectID uuid.UUID)
 	return err
 }
 
+const countDefaultFollowersOutsideWorkflow = `-- name: CountDefaultFollowersOutsideWorkflow :one
+SELECT COUNT(*)::int FROM tasks t
+LEFT JOIN task_types tt ON tt.id = t.task_type_id
+WHERE t.project_id = $1 AND t.deleted_at IS NULL
+  AND tt.workflow_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM workflow_states ws
+      WHERE ws.workflow_id = $2 AND ws.state_id = t.state_id
+  )
+`
+
+type CountDefaultFollowersOutsideWorkflowParams struct {
+	ProjectID  uuid.UUID `json:"project_id"`
+	WorkflowID uuid.UUID `json:"workflow_id"`
+}
+
+// Live tasks that follow the project's default workflow (no type, or a type with no
+// workflow) whose state the given workflow does not use.
+func (q *Queries) CountDefaultFollowersOutsideWorkflow(ctx context.Context, arg CountDefaultFollowersOutsideWorkflowParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countDefaultFollowersOutsideWorkflow, arg.ProjectID, arg.WorkflowID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countTaskTypesForWorkflow = `-- name: CountTaskTypesForWorkflow :one
 SELECT COUNT(*)::int FROM task_types WHERE workflow_id = $1
 `

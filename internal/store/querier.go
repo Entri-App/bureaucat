@@ -91,6 +91,9 @@ type Querier interface {
 	// Only conversations with at least one user message.
 	CountAssistantConversations(ctx context.Context) (CountAssistantConversationsRow, error)
 	CountAttachments(ctx context.Context) (int64, error)
+	// Live tasks that follow the project's default workflow (no type, or a type with no
+	// workflow) whose state the given workflow does not use.
+	CountDefaultFollowersOutsideWorkflow(ctx context.Context, arg CountDefaultFollowersOutsideWorkflowParams) (int32, error)
 	CountDeletedProjects(ctx context.Context) (int64, error)
 	CountEmailNotificationUsers(ctx context.Context) (int64, error)
 	// Projects a token may be limited to: live ones the user belongs to (any live one for admins).
