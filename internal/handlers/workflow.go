@@ -24,8 +24,10 @@ type WorkflowStateConfig struct {
 	PosY            float64     `json:"pos_y"`
 	AddAssignees    []uuid.UUID `json:"add_assignees"`
 	RemoveAssignees []uuid.UUID `json:"remove_assignees"`
-	// RequiresDueDate keeps tasks without a due date out of the state.
-	RequiresDueDate bool `json:"requires_due_date"`
+	// RequiresDueDate, RequiresAssignee and RequiresEstimate keep tasks missing that field out of the state.
+	RequiresDueDate  bool `json:"requires_due_date"`
+	RequiresAssignee bool `json:"requires_assignee"`
+	RequiresEstimate bool `json:"requires_estimate"`
 }
 
 // WorkflowTransitionConfig is an allowed transition and who may make it. An
@@ -111,6 +113,7 @@ func (h *TaskHandler) loadWorkflow(c *echo.Context, projectID uuid.UUID) (Workfl
 		stateIdx[s.StateID] = len(resp.States)
 		resp.States = append(resp.States, WorkflowStateConfig{
 			StateID: s.StateID, IsEntry: s.IsEntry, PosX: s.PosX, PosY: s.PosY, RequiresDueDate: s.RequiresDueDate,
+			RequiresAssignee: s.RequiresAssignee, RequiresEstimate: s.RequiresEstimate,
 			AddAssignees: []uuid.UUID{}, RemoveAssignees: []uuid.UUID{},
 		})
 	}
@@ -302,7 +305,7 @@ func saveWorkflowTx(c *echo.Context, q *store.Queries, projectID uuid.UUID, req 
 	for _, s := range req.States {
 		if err := q.CreateWorkflowState(ctx, store.CreateWorkflowStateParams{
 			StateID: s.StateID, ProjectID: projectID, IsEntry: s.IsEntry, PosX: s.PosX, PosY: s.PosY,
-			RequiresDueDate: s.RequiresDueDate,
+			RequiresDueDate: s.RequiresDueDate, RequiresAssignee: s.RequiresAssignee, RequiresEstimate: s.RequiresEstimate,
 		}); err != nil {
 			return err
 		}

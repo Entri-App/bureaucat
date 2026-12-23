@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -106,10 +107,25 @@ func CheckEntry(ctx context.Context, q store.Querier, projectID, stateID uuid.UU
 	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("the project workflow does not allow new tasks to start in %q", st.Name)}
 }
 
-// CheckRequiredFields verifies a task may enter stateID: a state that requires a due date
-// turns away a task without one. hasDueDate is the task's due date after the change.
-func CheckRequiredFields(ctx context.Context, q store.Querier, projectID, stateID uuid.UUID, hasDueDate bool) error {
-	if hasDueDate {
+// TaskFields says which of the fields a state can require a task has, as it will be
+// after the change being checked.
+type TaskFields struct {
+	DueDate, Assignee, Estimate bool
+}
+
+// CurrentTaskFields reads which required fields the task has now.
+func CurrentTaskFields(ctx context.Context, q store.Querier, taskID uuid.UUID) (TaskFields, error) {
+	r, err := q.GetTaskRequiredFields(ctx, taskID)
+	if err != nil {
+		return TaskFields{}, err
+	}
+	return TaskFields{DueDate: r.HasDueDate, Assignee: r.HasAssignee, Estimate: r.HasEstimate}, nil
+}
+
+// CheckRequiredFields verifies a task may enter stateID: a state that requires a due
+// date, an assignee or an estimate turns away a task missing any of them.
+func CheckRequiredFields(ctx context.Context, q store.Querier, projectID, stateID uuid.UUID, has TaskFields) error {
+	if has.DueDate && has.Assignee && has.Estimate {
 		return nil
 	}
 	on, err := Enabled(ctx, q, projectID)
@@ -123,11 +139,29 @@ func CheckRequiredFields(ctx context.Context, q store.Querier, projectID, stateI
 	if err != nil {
 		return err
 	}
-	if !ws.RequiresDueDate {
+	var missing []string
+	if ws.RequiresDueDate && !has.DueDate {
+		missing = append(missing, "a due date")
+	}
+	if ws.RequiresAssignee && !has.Assignee {
+		missing = append(missing, "an assignee")
+	}
+	if ws.RequiresEstimate && !has.Estimate {
+		missing = append(missing, "an estimate")
+	}
+	if len(missing) == 0 {
 		return nil
 	}
 	st, _ := q.GetProjectStateByID(ctx, stateID)
-	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("add a due date before moving the task to %q", st.Name)}
+	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("add %s before moving the task to %q", joinAnd(missing), st.Name)}
+}
+
+// joinAnd lists items as "a", "a and b" or "a, b and c".
+func joinAnd(items []string) string {
+	if len(items) == 1 {
+		return items[0]
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
 }
 
 // AutoAdvance returns the target of stateID's automatic transition when the task
@@ -153,10 +187,21 @@ func AutoAdvance(ctx context.Context, q store.Querier, projectID, taskID, stateI
 		ids[i] = id.String()
 	}
 	visited, err := q.CountVisitedStates(ctx, store.CountVisitedStatesParams{TaskID: taskID, StateIds: ids})
+	if err != nil || visited != int64(len(required)) {
+		return uuid.Nil, false, err
+	}
+	// An automatic move must not take the task into a state whose required fields it lacks.
+	has, err := CurrentTaskFields(ctx, q, taskID)
 	if err != nil {
 		return uuid.Nil, false, err
 	}
-	return tr.ToStateID, visited == int64(len(required)), nil
+	var refused *Error
+	if err := CheckRequiredFields(ctx, q, projectID, tr.ToStateID, has); errors.As(err, &refused) {
+		return uuid.Nil, false, nil
+	} else if err != nil {
+		return uuid.Nil, false, err
+	}
+	return tr.ToStateID, true, nil
 }
 
 // ApplyOnEnter runs stateID's on-enter actions for the task and returns the

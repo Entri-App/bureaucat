@@ -254,6 +254,8 @@ type Querier interface {
 	GetTaskCycleID(ctx context.Context, taskID uuid.UUID) (uuid.UUID, error)
 	GetTaskLink(ctx context.Context, arg GetTaskLinkParams) (TaskLink, error)
 	GetTaskPullRequest(ctx context.Context, arg GetTaskPullRequestParams) (GitPullRequest, error)
+	// Which of the fields a workflow state can require the task has now.
+	GetTaskRequiredFields(ctx context.Context, id uuid.UUID) (GetTaskRequiredFieldsRow, error)
 	GetTaskTemplateByID(ctx context.Context, id uuid.UUID) (TaskTemplate, error)
 	GetUploadByID(ctx context.Context, id uuid.UUID) (Upload, error)
 	GetUserByEmail(ctx context.Context, email string) (GetUserByEmailRow, error)

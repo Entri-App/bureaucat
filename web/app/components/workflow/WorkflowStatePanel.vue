@@ -45,6 +45,22 @@ const config = computed(() => props.config);
       </span>
     </label>
 
+    <label class="flex items-start gap-2 text-sm">
+      <Checkbox v-model="config.requires_assignee" :disabled="!editable" class="mt-0.5" />
+      <span>
+        Require assignee
+        <span class="block text-xs text-muted-foreground">Tasks need an assignee to move here.</span>
+      </span>
+    </label>
+
+    <label class="flex items-start gap-2 text-sm">
+      <Checkbox v-model="config.requires_estimate" :disabled="!editable" class="mt-0.5" />
+      <span>
+        Require estimate
+        <span class="block text-xs text-muted-foreground">Tasks need an estimate (story points) to move here.</span>
+      </span>
+    </label>
+
     <div class="space-y-2">
       <MemberSelector
         v-model="config.add_assignees"
