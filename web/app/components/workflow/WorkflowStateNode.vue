@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Handle, Position } from "@vue-flow/core";
-import { AlertTriangle, LogIn, UserMinus, UserPlus } from "lucide-vue-next";
+import { AlertTriangle, CalendarClock, Gauge, LogIn, UserCheck, UserMinus, UserPlus } from "lucide-vue-next";
 import type { ProjectState, WorkflowStateConfig } from "~/types";
 
 defineProps<{
@@ -26,6 +26,15 @@ const centerHandle = { top: "50%", left: "50%", transform: "translate(-50%, -50%
     <div class="flex items-center gap-2 text-[11px] text-muted-foreground">
       <span class="capitalize">{{ data.state?.state_type }}</span>
       <span v-if="data.config.is_entry" class="flex items-center gap-0.5"><LogIn class="size-3" />Entry</span>
+      <span v-if="data.config.requires_due_date" class="flex items-center gap-0.5" title="Requires a due date">
+        <CalendarClock class="size-3" />Due date
+      </span>
+      <span v-if="data.config.requires_assignee" class="flex items-center gap-0.5" title="Requires an assignee">
+        <UserCheck class="size-3" />Assignee
+      </span>
+      <span v-if="data.config.requires_estimate" class="flex items-center gap-0.5" title="Requires an estimate">
+        <Gauge class="size-3" />Estimate
+      </span>
       <span v-if="data.config.add_assignees.length" class="flex items-center gap-0.5">
         <UserPlus class="size-3" />{{ data.config.add_assignees.length }}
       </span>

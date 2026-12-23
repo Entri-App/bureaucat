@@ -152,6 +152,7 @@ type TaskResponse struct {
 	SubtaskCount     int               `json:"subtask_count"`
 	CycleID          *uuid.UUID        `json:"cycle_id,omitempty"`
 	CycleTitle       *string           `json:"cycle_title,omitempty"`
+	PastCycles       []TaskCycleInfo   `json:"past_cycles,omitempty"`
 	Modules          []TaskModuleInfo  `json:"modules,omitempty"`
 	Followers        []FollowerResponse `json:"followers,omitempty"`
 	SearchMatch      *store.TaskMatch   `json:"search_match,omitempty"`
@@ -620,6 +621,15 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 	if err := workflow.CheckEntry(ctx, h.store, projectID, stateID); err != nil {
 		return workflowHTTPError(err)
 	}
+	has := workflow.TaskFields{DueDate: req.DueDate != nil, Estimate: req.Estimate != nil}
+	for _, s := range req.Assignees {
+		if id, err := uuid.Parse(s); err == nil {
+			has.Assignees = append(has.Assignees, id)
+		}
+	}
+	if err := workflow.CheckRequiredFields(ctx, h.store, projectID, stateID, has); err != nil {
+		return workflowHTTPError(err)
+	}
 
 	priority := int32(0)
 	if req.Priority != nil {
@@ -924,6 +934,7 @@ func (h *TaskHandler) GetTask(c *echo.Context) error {
 		CommentCount:     int(task.CommentCount),
 		CycleID:          cycleID,
 		CycleTitle:       cycleTitle,
+		PastCycles:       h.getTaskPastCycles(ctx, task.ID),
 		Modules:          h.getTaskModules(ctx, task.ID),
 		Followers:        h.getTaskFollowers(ctx, task.ID),
 		CreatedAt:       task.CreatedAt.Time,
@@ -944,8 +955,27 @@ func (h *TaskHandler) getTaskModules(ctx context.Context, taskID uuid.UUID) []Ta
 	return modules
 }
 
-// getTaskCycle returns the cycle a task belongs to, if any. A task belongs to
-// at most one cycle.
+// TaskCycleInfo names a cycle a task was in.
+type TaskCycleInfo struct {
+	ID    uuid.UUID `json:"id"`
+	Title string    `json:"title"`
+}
+
+// getTaskPastCycles returns the cycles a task was carried over from, latest first.
+func (h *TaskHandler) getTaskPastCycles(ctx context.Context, taskID uuid.UUID) []TaskCycleInfo {
+	rows, err := h.store.ListTaskPastCycles(ctx, taskID)
+	if err != nil {
+		return nil
+	}
+	cycles := make([]TaskCycleInfo, len(rows))
+	for i, r := range rows {
+		cycles[i] = TaskCycleInfo{ID: r.ID, Title: r.Title}
+	}
+	return cycles
+}
+
+// getTaskCycle returns the cycle a task belongs to now, if any. A task is current
+// in at most one cycle; the cycles it was carried over from are its past cycles.
 func (h *TaskHandler) getTaskCycle(ctx context.Context, taskID uuid.UUID) (*uuid.UUID, *string) {
 	cycleID, err := h.store.GetTaskCycleID(ctx, taskID)
 	if err != nil {
@@ -1049,6 +1079,20 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	}
 	if effectiveStart != nil && effectiveDue != nil && effectiveDue.Before(*effectiveStart) {
 		return echo.NewHTTPError(http.StatusBadRequest, "due date cannot be before start date")
+	}
+	if stateID.Valid && uuid.UUID(stateID.Bytes) != oldTask.StateID {
+		// Check the task as it will be: this request may set the due date or estimate too.
+		has, err := workflow.CurrentTaskFields(ctx, q, oldTask.ID)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to update task")
+		}
+		has.DueDate = effectiveDue != nil
+		if req.Estimate.Set {
+			has.Estimate = req.Estimate.Value != nil
+		}
+		if err := workflow.CheckRequiredFields(ctx, q, projectID, stateID.Bytes, has); err != nil {
+			return workflowHTTPError(err)
+		}
 	}
 
 	if err := validateEstimate(req.Estimate.Value); err != nil {
@@ -1177,6 +1221,9 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 
 	if stateChanged {
 		h.applyWorkflowOnEnter(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
+		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
+	} else if req.DueDate.Set || req.Estimate.Set {
+		// An automatic move held back for a missing due date or estimate can go ahead now.
 		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
 	}
 
@@ -1711,6 +1758,8 @@ func (h *TaskHandler) AddAssignee(c *echo.Context) error {
 	}
 
 	h.notifyAssigned(ctx, requestBaseURL(c), userID, assigneeID, c.Request().Header.Get(auth.HeaderProjectKey), taskNum, task.Title)
+	// An automatic move held back for a missing assignee can go ahead now.
+	h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, c.Request().Header.Get(auth.HeaderProjectKey), task.ID, taskNum, task.Title, task.StateID, userID)
 
 	return c.JSON(http.StatusCreated, map[string]string{"message": "assignee added"})
 }
@@ -2275,8 +2324,20 @@ func (h *TaskHandler) moveTaskTx(ctx context.Context, task store.GetTaskByProjec
 		return 0, err
 	}
 
+	// The destination's workflow holds moved tasks to the fields their new state requires.
+	checkRequired := func(row store.MoveTaskRow) error {
+		has, err := workflow.CurrentTaskFields(ctx, q, row.ID)
+		if err != nil {
+			return err
+		}
+		return workflow.CheckRequiredFields(ctx, q, dest.ID, row.StateID, has)
+	}
+
 	parent, newState, err := h.moveOneWithinTx(ctx, q, task.ID, task.StateName, dest, entry, actorID)
 	if err != nil {
+		return 0, err
+	}
+	if err := checkRequired(parent); err != nil {
 		return 0, err
 	}
 	newNumber := parent.TaskNumber
@@ -2292,6 +2353,13 @@ func (h *TaskHandler) moveTaskTx(ctx context.Context, task store.GetTaskByProjec
 	for _, child := range children {
 		moved, newState, err := h.moveOneWithinTx(ctx, q, child.ID, child.StateName, dest, entry, actorID)
 		if err != nil {
+			return 0, err
+		}
+		if err := checkRequired(moved); err != nil {
+			var wfErr *workflow.Error
+			if errors.As(err, &wfErr) {
+				return 0, &workflow.Error{Status: wfErr.Status, Message: "subtask " + task.ProjectKey + "-" + strconv.Itoa(int(child.TaskNumber)) + ": " + wfErr.Message}
+			}
 			return 0, err
 		}
 		entered = append(entered, movedTask{row: moved, oldNumber: child.TaskNumber, oldStateID: child.StateID, oldState: child.StateName, newState: newState})

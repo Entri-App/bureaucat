@@ -16,12 +16,12 @@ SET enabled = sqlc.arg('enabled'), updated_at = NOW()
 WHERE project_id = sqlc.arg('project_id');
 
 -- name: ListWorkflowStates :many
-SELECT state_id, project_id, is_entry, pos_x, pos_y
+SELECT state_id, project_id, is_entry, pos_x, pos_y, requires_due_date, requires_assignee, requires_estimate
 FROM workflow_states
 WHERE project_id = $1;
 
 -- name: GetWorkflowState :one
-SELECT state_id, project_id, is_entry, pos_x, pos_y
+SELECT state_id, project_id, is_entry, pos_x, pos_y, requires_due_date, requires_assignee, requires_estimate
 FROM workflow_states
 WHERE state_id = $1;
 
@@ -29,8 +29,17 @@ WHERE state_id = $1;
 DELETE FROM workflow_states WHERE project_id = $1;
 
 -- name: CreateWorkflowState :exec
-INSERT INTO workflow_states (state_id, project_id, is_entry, pos_x, pos_y)
-VALUES (sqlc.arg('state_id'), sqlc.arg('project_id'), sqlc.arg('is_entry'), sqlc.arg('pos_x'), sqlc.arg('pos_y'));
+INSERT INTO workflow_states (state_id, project_id, is_entry, pos_x, pos_y, requires_due_date, requires_assignee, requires_estimate)
+VALUES (sqlc.arg('state_id'), sqlc.arg('project_id'), sqlc.arg('is_entry'), sqlc.arg('pos_x'), sqlc.arg('pos_y'),
+        sqlc.arg('requires_due_date'), sqlc.arg('requires_assignee'), sqlc.arg('requires_estimate'));
+
+-- name: GetTaskRequiredFields :one
+-- Which of the fields a workflow state can require the task has now.
+SELECT (t.due_date IS NOT NULL)::boolean AS has_due_date,
+       (t.estimate IS NOT NULL)::boolean AS has_estimate,
+       ARRAY(SELECT ta.user_id FROM task_assignees ta WHERE ta.task_id = t.id)::uuid[] AS assignee_ids
+FROM tasks t
+WHERE t.id = $1;
 
 -- name: ListWorkflowTransitions :many
 SELECT id, project_id, from_state_id, to_state_id, allow_assignees, allow_creator, is_auto

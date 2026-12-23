@@ -72,6 +72,8 @@ export interface CycleMetrics {
   in_progress: number;
   todo: number;
   cancelled: number;
+  /** Tasks carried over to a later cycle: counted in total, never as completed. */
+  carried_over: number;
   state_breakdown: CycleStateBucket[];
   assignees: CycleAssigneeSummary[];
 }

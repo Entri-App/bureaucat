@@ -81,16 +81,20 @@ func (q *Queries) CountVisitedStates(ctx context.Context, arg CountVisitedStates
 }
 
 const createWorkflowState = `-- name: CreateWorkflowState :exec
-INSERT INTO workflow_states (state_id, project_id, is_entry, pos_x, pos_y)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO workflow_states (state_id, project_id, is_entry, pos_x, pos_y, requires_due_date, requires_assignee, requires_estimate)
+VALUES ($1, $2, $3, $4, $5,
+        $6, $7, $8)
 `
 
 type CreateWorkflowStateParams struct {
-	StateID   uuid.UUID `json:"state_id"`
-	ProjectID uuid.UUID `json:"project_id"`
-	IsEntry   bool      `json:"is_entry"`
-	PosX      float64   `json:"pos_x"`
-	PosY      float64   `json:"pos_y"`
+	StateID          uuid.UUID `json:"state_id"`
+	ProjectID        uuid.UUID `json:"project_id"`
+	IsEntry          bool      `json:"is_entry"`
+	PosX             float64   `json:"pos_x"`
+	PosY             float64   `json:"pos_y"`
+	RequiresDueDate  bool      `json:"requires_due_date"`
+	RequiresAssignee bool      `json:"requires_assignee"`
+	RequiresEstimate bool      `json:"requires_estimate"`
 }
 
 func (q *Queries) CreateWorkflowState(ctx context.Context, arg CreateWorkflowStateParams) error {
@@ -100,6 +104,9 @@ func (q *Queries) CreateWorkflowState(ctx context.Context, arg CreateWorkflowSta
 		arg.IsEntry,
 		arg.PosX,
 		arg.PosY,
+		arg.RequiresDueDate,
+		arg.RequiresAssignee,
+		arg.RequiresEstimate,
 	)
 	return err
 }
@@ -184,8 +191,30 @@ func (q *Queries) GetProjectWorkflow(ctx context.Context, projectID uuid.UUID) (
 	return i, err
 }
 
+const getTaskRequiredFields = `-- name: GetTaskRequiredFields :one
+SELECT (t.due_date IS NOT NULL)::boolean AS has_due_date,
+       (t.estimate IS NOT NULL)::boolean AS has_estimate,
+       ARRAY(SELECT ta.user_id FROM task_assignees ta WHERE ta.task_id = t.id)::uuid[] AS assignee_ids
+FROM tasks t
+WHERE t.id = $1
+`
+
+type GetTaskRequiredFieldsRow struct {
+	HasDueDate  bool        `json:"has_due_date"`
+	HasEstimate bool        `json:"has_estimate"`
+	AssigneeIds []uuid.UUID `json:"assignee_ids"`
+}
+
+// Which of the fields a workflow state can require the task has now.
+func (q *Queries) GetTaskRequiredFields(ctx context.Context, id uuid.UUID) (GetTaskRequiredFieldsRow, error) {
+	row := q.db.QueryRow(ctx, getTaskRequiredFields, id)
+	var i GetTaskRequiredFieldsRow
+	err := row.Scan(&i.HasDueDate, &i.HasEstimate, &i.AssigneeIds)
+	return i, err
+}
+
 const getWorkflowState = `-- name: GetWorkflowState :one
-SELECT state_id, project_id, is_entry, pos_x, pos_y
+SELECT state_id, project_id, is_entry, pos_x, pos_y, requires_due_date, requires_assignee, requires_estimate
 FROM workflow_states
 WHERE state_id = $1
 `
@@ -199,6 +228,9 @@ func (q *Queries) GetWorkflowState(ctx context.Context, stateID uuid.UUID) (Work
 		&i.IsEntry,
 		&i.PosX,
 		&i.PosY,
+		&i.RequiresDueDate,
+		&i.RequiresAssignee,
+		&i.RequiresEstimate,
 	)
 	return i, err
 }
@@ -373,7 +405,7 @@ func (q *Queries) ListWorkflowStateActions(ctx context.Context, projectID uuid.U
 }
 
 const listWorkflowStates = `-- name: ListWorkflowStates :many
-SELECT state_id, project_id, is_entry, pos_x, pos_y
+SELECT state_id, project_id, is_entry, pos_x, pos_y, requires_due_date, requires_assignee, requires_estimate
 FROM workflow_states
 WHERE project_id = $1
 `
@@ -393,6 +425,9 @@ func (q *Queries) ListWorkflowStates(ctx context.Context, projectID uuid.UUID) (
 			&i.IsEntry,
 			&i.PosX,
 			&i.PosY,
+			&i.RequiresDueDate,
+			&i.RequiresAssignee,
+			&i.RequiresEstimate,
 		); err != nil {
 			return nil, err
 		}

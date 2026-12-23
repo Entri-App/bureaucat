@@ -5,6 +5,8 @@ interface ProgressMetrics {
   in_progress: number;
   todo: number;
   cancelled: number;
+  /** Tasks carried over to a later cycle: counted in total, never as done. */
+  carried_over?: number;
 }
 
 const props = defineProps<{
@@ -51,6 +53,10 @@ const progressPct = computed(() => {
       <div class="flex justify-between">
         <dt class="text-muted-foreground">Cancelled</dt>
         <dd class="font-medium tabular-nums">{{ metrics?.cancelled ?? 0 }}</dd>
+      </div>
+      <div v-if="metrics?.carried_over" class="flex justify-between">
+        <dt class="text-muted-foreground">Carried over</dt>
+        <dd class="font-medium tabular-nums">{{ metrics.carried_over }}</dd>
       </div>
     </dl>
   </section>

@@ -429,10 +429,11 @@ type Cycle struct {
 }
 
 type CycleTask struct {
-	CycleID uuid.UUID          `json:"cycle_id"`
-	TaskID  uuid.UUID          `json:"task_id"`
-	AddedAt pgtype.Timestamptz `json:"added_at"`
-	AddedBy uuid.UUID          `json:"added_by"`
+	CycleID   uuid.UUID          `json:"cycle_id"`
+	TaskID    uuid.UUID          `json:"task_id"`
+	AddedAt   pgtype.Timestamptz `json:"added_at"`
+	AddedBy   uuid.UUID          `json:"added_by"`
+	IsCurrent bool               `json:"is_current"`
 }
 
 type Feedback struct {
@@ -836,11 +837,14 @@ type WebhookProject struct {
 }
 
 type WorkflowState struct {
-	StateID   uuid.UUID `json:"state_id"`
-	ProjectID uuid.UUID `json:"project_id"`
-	IsEntry   bool      `json:"is_entry"`
-	PosX      float64   `json:"pos_x"`
-	PosY      float64   `json:"pos_y"`
+	StateID          uuid.UUID `json:"state_id"`
+	ProjectID        uuid.UUID `json:"project_id"`
+	IsEntry          bool      `json:"is_entry"`
+	PosX             float64   `json:"pos_x"`
+	PosY             float64   `json:"pos_y"`
+	RequiresDueDate  bool      `json:"requires_due_date"`
+	RequiresAssignee bool      `json:"requires_assignee"`
+	RequiresEstimate bool      `json:"requires_estimate"`
 }
 
 type WorkflowStateAction struct {

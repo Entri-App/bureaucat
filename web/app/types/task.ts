@@ -29,6 +29,8 @@ export interface Task {
   subtask_count?: number;
   cycle_id?: string;
   cycle_title?: string;
+  /** Cycles the task was carried over from, latest first. */
+  past_cycles?: TaskPastCycle[];
   modules?: TaskModule[];
   followers?: TaskFollower[];
   search_match?: TaskSearchMatch;
@@ -140,6 +142,12 @@ export interface TaskLabel {
 
 // A module a task belongs to. Tasks can be in several modules at once.
 export interface TaskModule {
+  id: string;
+  title: string;
+}
+
+/** A cycle a task was in before being carried over to its current one. */
+export interface TaskPastCycle {
   id: string;
   title: string;
 }
