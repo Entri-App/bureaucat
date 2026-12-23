@@ -14,9 +14,11 @@ const emit = defineEmits<{
   openWorkflow: [];
 }>();
 
-const { workflows, getWorkflow } = useWorkflow();
-onMounted(() => getWorkflow(props.projectKey));
-const workflowEnabled = computed(() => !!workflows[props.projectKey]?.enabled);
+const { summaries, listWorkflows } = useWorkflow();
+onMounted(() => listWorkflows(props.projectKey));
+// On when any of the project's workflows is enforced; checking which graphs use each state would mean
+// loading every workflow.
+const workflowEnabled = computed(() => !!summaries[props.projectKey]?.some((w) => w.enabled));
 
 const { createState, updateState, setDefaultState, deleteState } = useProjects();
 
