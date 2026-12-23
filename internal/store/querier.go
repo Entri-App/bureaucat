@@ -233,7 +233,6 @@ type Querier interface {
 	// ==================== WORKFLOW ENGINE ====================
 	// The project's default workflow: the one tasks follow until task types pick another.
 	GetDefaultWorkflow(ctx context.Context, projectID uuid.UUID) (Workflow, error)
-	GetDefaultWorkflowForShare(ctx context.Context, projectID uuid.UUID) (Workflow, error)
 	GetDefaultWorkflowForUpdate(ctx context.Context, projectID uuid.UUID) (Workflow, error)
 	// The user's role in a project behind the workspace boundary (see the project_access view).
 	GetEffectiveProjectRole(ctx context.Context, arg GetEffectiveProjectRoleParams) (string, error)
@@ -576,6 +575,10 @@ type Querier interface {
 	// as a subtask.
 	SetTaskParent(ctx context.Context, arg SetTaskParentParams) error
 	SetWorkflowEnabled(ctx context.Context, arg SetWorkflowEnabledParams) (int64, error)
+	// Share-locks every workflow of the project in the same id order LockProjectWorkflows
+	// uses, so a reader holding several of them can't deadlock with a default swap.
+	// Rows read after waiting are their latest versions, so is_default is current.
+	ShareProjectWorkflows(ctx context.Context, projectID uuid.UUID) ([]Workflow, error)
 	// Mark the remaining closed-window rows processed so they are never emailed later.
 	SkipEmailNotifications(ctx context.Context, cutoff pgtype.Timestamptz) error
 	SoftDeleteComment(ctx context.Context, id uuid.UUID) error

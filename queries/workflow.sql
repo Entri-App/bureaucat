@@ -30,10 +30,14 @@ FROM workflows
 WHERE id = sqlc.arg('id')
 FOR SHARE;
 
--- name: GetDefaultWorkflowForShare :one
+-- name: ShareProjectWorkflows :many
+-- Share-locks every workflow of the project in the same id order LockProjectWorkflows
+-- uses, so a reader holding several of them can't deadlock with a default swap.
+-- Rows read after waiting are their latest versions, so is_default is current.
 SELECT id, project_id, name, is_default, enabled, created_at, updated_at
 FROM workflows
-WHERE project_id = sqlc.arg('project_id') AND is_default
+WHERE project_id = sqlc.arg('project_id')
+ORDER BY id
 FOR SHARE;
 
 -- name: LockProjectWorkflows :many

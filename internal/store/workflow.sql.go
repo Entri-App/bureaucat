@@ -337,28 +337,6 @@ func (q *Queries) GetDefaultWorkflow(ctx context.Context, projectID uuid.UUID) (
 	return i, err
 }
 
-const getDefaultWorkflowForShare = `-- name: GetDefaultWorkflowForShare :one
-SELECT id, project_id, name, is_default, enabled, created_at, updated_at
-FROM workflows
-WHERE project_id = $1 AND is_default
-FOR SHARE
-`
-
-func (q *Queries) GetDefaultWorkflowForShare(ctx context.Context, projectID uuid.UUID) (Workflow, error) {
-	row := q.db.QueryRow(ctx, getDefaultWorkflowForShare, projectID)
-	var i Workflow
-	err := row.Scan(
-		&i.ID,
-		&i.ProjectID,
-		&i.Name,
-		&i.IsDefault,
-		&i.Enabled,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
 const getDefaultWorkflowForUpdate = `-- name: GetDefaultWorkflowForUpdate :one
 SELECT id, project_id, name, is_default, enabled, created_at, updated_at
 FROM workflows
@@ -954,6 +932,45 @@ func (q *Queries) SetWorkflowEnabled(ctx context.Context, arg SetWorkflowEnabled
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const shareProjectWorkflows = `-- name: ShareProjectWorkflows :many
+SELECT id, project_id, name, is_default, enabled, created_at, updated_at
+FROM workflows
+WHERE project_id = $1
+ORDER BY id
+FOR SHARE
+`
+
+// Share-locks every workflow of the project in the same id order LockProjectWorkflows
+// uses, so a reader holding several of them can't deadlock with a default swap.
+// Rows read after waiting are their latest versions, so is_default is current.
+func (q *Queries) ShareProjectWorkflows(ctx context.Context, projectID uuid.UUID) ([]Workflow, error) {
+	rows, err := q.db.Query(ctx, shareProjectWorkflows, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Workflow{}
+	for rows.Next() {
+		var i Workflow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProjectID,
+			&i.Name,
+			&i.IsDefault,
+			&i.Enabled,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const touchWorkflow = `-- name: TouchWorkflow :exec

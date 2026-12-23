@@ -141,58 +141,46 @@ func (h *ProjectHandler) checkWorkflowInProject(ctx context.Context, projectID u
 	return nil
 }
 
-// shareDefaultWorkflow share-locks the project's default workflow. Like
-// lockDefaultWorkflow it reads twice, since a default swap committed while the first
-// read waited hides both defaults from it.
-func shareDefaultWorkflow(ctx context.Context, q *store.Queries, projectID uuid.UUID) (store.Workflow, error) {
-	w, err := q.GetDefaultWorkflowForShare(ctx, projectID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		w, err = q.GetDefaultWorkflowForShare(ctx, projectID)
-	}
-	return w, err
-}
-
 // checkTaskTypeRemap refuses pointing tt at target (nil: the project's default
 // workflow) while tasks of the type sit in states that workflow does not use, if it
 // is enabled. It runs in the caller's transaction, with tt row-locked, and
-// share-locks the target so it can't be disabled, deleted or swapped meanwhile.
+// share-locks the project's workflows so the target can't be disabled, deleted or
+// swapped meanwhile.
 func checkTaskTypeRemap(ctx context.Context, q *store.Queries, projectID uuid.UUID, tt store.TaskType, target *uuid.UUID) error {
 	current := pgUUIDToUUIDPtr(tt.WorkflowID)
 	if (current == nil && target == nil) || (current != nil && target != nil && *current == *target) {
 		return nil
 	}
 	fail := echo.NewHTTPError(http.StatusInternalServerError, "failed to update task type")
-	var wf store.Workflow
-	var err error
-	if target != nil {
-		wf, err = q.GetWorkflowForShare(ctx, *target)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return echo.NewHTTPError(http.StatusBadRequest, "workflow not in this project")
-		}
-	} else {
-		wf, err = shareDefaultWorkflow(ctx, q, projectID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-	}
+	// One statement locks the target and the default together, in id order.
+	rows, err := q.ShareProjectWorkflows(ctx, projectID)
 	if err != nil {
 		return fail
 	}
-	if !wf.Enabled {
+	var wf, def *store.Workflow
+	for i := range rows {
+		if rows[i].IsDefault {
+			def = &rows[i]
+		}
+		if target != nil && rows[i].ID == *target {
+			wf = &rows[i]
+		}
+	}
+	if target == nil {
+		wf = def
+	} else if wf == nil {
+		return echo.NewHTTPError(http.StatusBadRequest, "workflow not in this project")
+	}
+	if wf == nil || !wf.Enabled {
 		return nil
 	}
 	// Tasks already follow the target when it is the type's workflow either way.
-	if current != nil && *current == wf.ID {
-		return nil
+	effective := current
+	if effective == nil && def != nil {
+		effective = &def.ID
 	}
-	if current == nil {
-		def, err := shareDefaultWorkflow(ctx, q, projectID)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return fail
-		}
-		if err == nil && def.ID == wf.ID {
-			return nil
-		}
+	if effective != nil && *effective == wf.ID {
+		return nil
 	}
 	n, err := q.CountTasksOfTypeOutsideWorkflow(ctx, store.CountTasksOfTypeOutsideWorkflowParams{
 		TaskTypeID: uuidPtrToPgtype(&tt.ID),
