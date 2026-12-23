@@ -34,6 +34,7 @@ type ProjectPlan struct {
 	HistoryChanges     int         `json:"history_changes"`        // Jira change entries
 	HistorySkipped     int         `json:"history_skipped_fields"` // changed fields left out (rank, resolution, ...)
 	BoardUsed          string      `json:"board_used,omitempty"`
+	BoardViews         []string    `json:"board_views,omitempty"` // narrowed boards saved as shared views
 	BoardsNotKept      []string    `json:"boards_not_kept,omitempty"`
 	States             []StatePlan `json:"states"`
 	Workflows          []string    `json:"workflows,omitempty"` // Jira workflows, merged into one
@@ -176,12 +177,16 @@ func Plan(dir string, projects []string) (*PlanReport, error) {
 
 		if b := primaryBoard(p.Boards); b != nil {
 			pp.BoardUsed = b.Name
-			for _, other := range p.Boards {
-				if other.ID != b.ID {
-					pp.BoardsNotKept = append(pp.BoardsNotKept, other.Name)
-				}
-			}
 		}
+		labelNames := make([]string, 0, len(labels))
+		for name := range labels {
+			labelNames = append(labelNames, name)
+		}
+		views, notKept := boardViews(p, labelLookup(labelNames))
+		for _, v := range views {
+			pp.BoardViews = append(pp.BoardViews, v.Name)
+		}
+		pp.BoardsNotKept = notKept
 		ordered := orderStatuses(p.Statuses, p.Boards, withWorkflowStatuses(used, p.Workflows))
 		names := uniqueStateNames(ordered)
 		def := defaultStateIndex(ordered)

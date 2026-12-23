@@ -123,11 +123,13 @@ func printPlan(rep *jiraimport.PlanReport) {
 		fmt.Printf("  %d cycles, %d modules, %d labels, %d subtasks, %d parents in other projects, %d block links, %d other links\n",
 			p.Cycles, p.Modules, p.Labels, p.Subtasks, p.ParentsElsewhere, p.BlockLinks, p.OtherLinks)
 		if p.BoardUsed != "" {
-			fmt.Printf("  board layout from %q", p.BoardUsed)
-			if len(p.BoardsNotKept) > 0 {
-				fmt.Printf("; not kept: %s", strings.Join(p.BoardsNotKept, ", "))
-			}
-			fmt.Println()
+			fmt.Printf("  board layout from %q\n", p.BoardUsed)
+		}
+		if len(p.BoardViews) > 0 {
+			fmt.Printf("  boards saved as shared views: %s\n", strings.Join(p.BoardViews, ", "))
+		}
+		if len(p.BoardsNotKept) > 0 {
+			fmt.Printf("  boards not kept: %s\n", strings.Join(p.BoardsNotKept, "; "))
 		}
 		for _, s := range p.States {
 			def := ""

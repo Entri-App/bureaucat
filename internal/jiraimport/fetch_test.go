@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -40,6 +41,9 @@ func newFakeJira(t *testing.T) *fakeJira {
 			{"id": "customfield_10026", "name": "Story Points", "custom": true, "schema": map[string]any{"type": "number"}},
 			{"id": "customfield_10020", "name": "Sprint", "custom": true, "schema": map[string]any{"type": "array", "custom": "com.pyxis.greenhopper.jira:gh-sprint"}},
 			{"id": "customfield_10015", "name": "Start date", "custom": true, "schema": map[string]any{"type": "date"}},
+			{"id": "customfield_10031", "name": "QA / Tester", "custom": true, "schema": map[string]any{"type": "array", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:multiuserpicker"}},
+			{"id": "customfield_10106", "name": "Release Note Visibility", "custom": true, "schema": map[string]any{"type": "array", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:multiselect"}},
+			{"id": "customfield_10025", "name": "[CHART] Time in Status", "custom": true, "schema": map[string]any{"type": "any", "custom": "com.atlassian.jira.ext.charting:timeinstatus"}},
 		})
 	})
 	mux.HandleFunc("GET /rest/api/3/project/search", func(w http.ResponseWriter, r *http.Request) {
@@ -213,6 +217,11 @@ func (f *fakeJira) issue1() map[string]any {
 			"fixVersions": []any{map[string]any{"id": "500"}},
 			"created":     "2026-11-01T09:30:00.000+0530", "updated": "2026-11-03T09:30:00.000+0530",
 			"customfield_10026": 2.5, "customfield_10015": "2026-11-05",
+			"customfield_10031":    []any{map[string]any{"accountId": "u9", "displayName": "Quinn Tester", "active": true}},
+			"customfield_10106":    []any{map[string]any{"value": "Public"}, map[string]any{"value": "Internal"}},
+			"customfield_10025":    "10_*:*_1_*:*_0",
+			"timeoriginalestimate": 37800, "versions": []any{map[string]any{"name": "1.0"}},
+			"environment":       map[string]any{"type": "doc", "content": []any{map[string]any{"type": "paragraph", "content": []any{map[string]any{"type": "text", "text": "Android 14"}}}}},
 			"customfield_10020": []any{map[string]any{"id": 31, "name": "Sprint 31", "state": "active", "boardId": 7}},
 			"attachment": []any{map[string]any{
 				"id": "900", "filename": "shot one.png", "mimeType": "image/png", "size": 7,
@@ -282,6 +291,9 @@ func TestFetchWritesSnapshot(t *testing.T) {
 	if site.Fields.Sprint != "customfield_10020" || site.Fields.StartDate != "customfield_10015" || len(site.Fields.StoryPoints) != 1 {
 		t.Fatalf("fields = %+v", site.Fields)
 	}
+	if len(site.Fields.Other) != 2 || site.Fields.Other[0].Name != "QA / Tester" || site.Fields.Other[1].Name != "Release Note Visibility" {
+		t.Fatalf("other fields = %+v (computed Time in Status must be left out)", site.Fields.Other)
+	}
 	if site.Users["u1"].Email != "ada@example.com" || site.Users["u2"].DisplayName != "Bo Dev" {
 		t.Fatalf("users = %+v", site.Users)
 	}
@@ -320,6 +332,19 @@ func TestFetchWritesSnapshot(t *testing.T) {
 	one, two := issues[0], issues[1]
 	if one.Number != 1 || one.PriorityName != "High" || *one.StoryPoints != 2.5 || one.StartDate == nil || len(one.SprintIDs) != 1 {
 		t.Fatalf("issue 1 = %+v", one)
+	}
+	want := []FieldValue{
+		{Name: "Affects versions", Text: "1.0"},
+		{Name: "Environment", Text: "Android 14"},
+		{Name: "Original estimate", Text: "10h 30m"},
+		{Name: "QA / Tester", Text: "Quinn Tester", UserIDs: []string{"u9"}},
+		{Name: "Release Note Visibility", Text: "Public, Internal"},
+	}
+	if !reflect.DeepEqual(one.Fields, want) {
+		t.Fatalf("fields = %+v", one.Fields)
+	}
+	if site.Users["u9"].DisplayName != "Quinn Tester" {
+		t.Fatalf("people in custom fields must be recorded as users: %+v", site.Users["u9"])
 	}
 	if len(one.Links) != 1 || !one.Links[0].Outward || one.Links[0].Phrase != "blocks" || one.Links[0].TargetKey != "ENG-2" {
 		t.Fatalf("links = %+v", one.Links)
@@ -417,7 +442,7 @@ func TestPlanFromSnapshot(t *testing.T) {
 		t.Fatalf("plan workflow = %v, %d moves, enforced %v, rules %v, due date %v",
 			p.Workflows, p.WorkflowMoves, p.WorkflowEnforced, p.WorkflowRules, p.WorkflowDueDate)
 	}
-	if rep.Users.Referenced != 2 || rep.Users.HiddenEmail != 1 {
+	if rep.Users.Referenced != 3 || rep.Users.HiddenEmail != 2 { // u9 is in a custom field
 		t.Fatalf("users = %+v", rep.Users)
 	}
 }

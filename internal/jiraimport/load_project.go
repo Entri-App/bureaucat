@@ -84,6 +84,7 @@ func (pl *projectLoad) write(ctx context.Context) error {
 		{"workflow", pl.writeWorkflow},
 		{"labels", pl.writeLabels},
 		{"templates", pl.writeTemplates},
+		{"views", pl.writeViews},
 		{"modules", pl.writeModules},
 		{"cycles", pl.writeCycles},
 		{"uploads", pl.writeUploads},
@@ -149,8 +150,9 @@ func (pl *projectLoad) writeStates(ctx context.Context, tx pgx.Tx) error {
 		[]string{"id", "project_id", "state_type", "name", "color", "position", "is_default", "created_at"}, rows)
 }
 
-// writeTemplates adds a task template per work type, applying its label, so new
-// tasks get a work type the way Jira asks for one. Bureaucat has no work type field.
+// writeTemplates adds a task template per work type, applying its label, and makes
+// the project require one, so new tasks get a work type the way Jira asks for one.
+// Bureaucat has no work type field.
 func (pl *projectLoad) writeTemplates(ctx context.Context, tx pgx.Tx) error {
 	rows := make([][]any, 0, len(pl.workTypes))
 	for _, name := range pl.workTypes {
@@ -158,8 +160,16 @@ func (pl *projectLoad) writeTemplates(ctx context.Context, tx pgx.Tx) error {
 			[]uuid.UUID{pl.labels[name]}, pl.now, pl.now})
 	}
 	pl.res.Templates = len(rows)
-	return copyRows(ctx, tx, "task_templates",
-		[]string{"id", "project_id", "name", "created_by", "default_labels", "created_at", "updated_at"}, rows)
+	if len(rows) == 0 {
+		return nil
+	}
+	if err := copyRows(ctx, tx, "task_templates",
+		[]string{"id", "project_id", "name", "created_by", "default_labels", "created_at", "updated_at"}, rows); err != nil {
+		return err
+	}
+	// As Jira asks for a work type, new tasks must start from a work type template.
+	_, err := tx.Exec(ctx, `UPDATE projects SET require_template = TRUE WHERE id = $1`, pl.projectID)
+	return err
 }
 
 // issueLabels lists an issue's label names: its type, components and Jira labels.
@@ -175,6 +185,9 @@ func issueLabels(is *Issue) []string {
 		if l = truncateRunes(strings.TrimSpace(l), maxLabelLen); l != "" {
 			out = append(out, l)
 		}
+	}
+	if isLowestPriority(is.PriorityName) {
+		out = append(out, lowestPriorityLabel)
 	}
 	return out
 }
@@ -202,6 +215,9 @@ func (pl *projectLoad) writeLabels(ctx context.Context, tx pgx.Tx) error {
 			if name = truncateRunes(strings.TrimSpace(name), maxLabelLen); name != "" {
 				add(name, jiraLabelColor)
 			}
+		}
+		if isLowestPriority(is.PriorityName) {
+			add(lowestPriorityLabel, lowestPriorityColor)
 		}
 	}
 	pl.labelColors = colors
@@ -342,7 +358,7 @@ func (pl *projectLoad) writeTasks(ctx context.Context, tx pgx.Tx) error {
 			state = pl.defState
 		}
 		var desc *string
-		if d := rw.Rewrite(is.DescriptionHTML); d != "" {
+		if d := rw.Rewrite(is.DescriptionHTML) + fieldsTableHTML(taskFieldRows(is)); d != "" {
 			desc = &d
 		}
 		title := truncateRunes(firstNonEmpty(strings.TrimSpace(is.Summary), "(no summary)"), maxTitleLen)
@@ -397,9 +413,27 @@ func (pl *projectLoad) writeTaskDetails(ctx context.Context, tx pgx.Tx) error {
 		by := pl.user(is.ReporterID, is.CreatorID)
 		pl.members[by] = true
 
-		if uid, ok := pl.users[is.AssigneeID]; ok {
-			assignees = append(assignees, []any{taskID, uid, created, by})
-			pl.members[uid] = true
+		// Other Assignees join the assignee; people in other people fields (QA / Tester,
+		// Code Reviewer, Designer...) follow the task, as Bureaucat has no such fields.
+		assigneeIDs, followerIDs := []string{is.AssigneeID}, []string{is.ReporterID, is.AssigneeID}
+		for _, fv := range is.Fields {
+			if isOtherAssignees(fv.Name) {
+				assigneeIDs = append(assigneeIDs, fv.UserIDs...)
+			}
+			followerIDs = append(followerIDs, fv.UserIDs...)
+			for _, accountID := range fv.UserIDs {
+				if uid, ok := pl.users[accountID]; ok {
+					pl.members[uid] = true
+				}
+			}
+		}
+		seenAssignee := map[uuid.UUID]bool{}
+		for _, accountID := range assigneeIDs {
+			if uid, ok := pl.users[accountID]; ok && !seenAssignee[uid] {
+				seenAssignee[uid] = true
+				assignees = append(assignees, []any{taskID, uid, created, by})
+				pl.members[uid] = true
+			}
 		}
 
 		seenLabel := map[uuid.UUID]bool{}
@@ -429,7 +463,7 @@ func (pl *projectLoad) writeTaskDetails(ctx context.Context, tx pgx.Tx) error {
 		}
 
 		seenFollower := map[uuid.UUID]bool{}
-		for _, accountID := range append([]string{is.ReporterID, is.AssigneeID}, is.WatcherIDs...) {
+		for _, accountID := range append(followerIDs, is.WatcherIDs...) {
 			if uid, ok := pl.users[accountID]; ok && !seenFollower[uid] {
 				seenFollower[uid] = true
 				followers = append(followers, []any{taskID, uid, created})
