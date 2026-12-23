@@ -208,6 +208,33 @@ func TestPlanWorkflowsSwitchesOffAWorkflowMissingItsTasksStates(t *testing.T) {
 	}
 }
 
+func TestDefaultWorkflowWithoutTheDefaultStatusIsSavedOff(t *testing.T) {
+	// The board puts the bugs' Triage first, so it is the project's default state, while
+	// the story workflow owns the most issues and is the default workflow.
+	states := []Status{{ID: "triage", Name: "Triage", Category: "new"}, {ID: "todo", Name: "To Do", Category: "new"}, {ID: "done", Name: "Done", Category: "done"}}
+	p := &Project{Workflows: []Workflow{
+		{Name: "Work", IssueTypes: []string{"Story"}, StatusIDs: []string{"todo", "done"}, Transitions: []Transition{{Name: "Done", ToID: "done"}}},
+		{Name: "Bugs", IssueTypes: []string{"Bug"}, StatusIDs: []string{"triage", "done"}, Transitions: []Transition{{Name: "Done", ToID: "done"}}},
+	}}
+	issues := []*Issue{{Key: "P-1", TypeName: "Story", StatusID: "todo"}, {Key: "P-2", TypeName: "Story", StatusID: "done"}, {Key: "P-3", TypeName: "Bug", StatusID: "triage"}}
+	wi := planWorkflows(p, issues, keptWorkflows(p.Workflows, issues), states, 0, nil)
+	// No story is in Triage, but new tasks start there with no way out: Work stays off.
+	work := wi.workflows[0]
+	if !work.isDefault || work.enabled || !work.entry["triage"] || strings.Join(statusIDs(work.states), ",") != "triage,todo,done" {
+		t.Fatalf("work = default %v, enabled %v, entries %v, states %v", work.isDefault, work.enabled, keys(work.entry), statusIDs(work.states))
+	}
+	if !wi.workflows[1].enabled {
+		t.Fatal("bugs should be enforced")
+	}
+
+	// Control: when the default workflow has the default status, it is enforced.
+	p.Workflows[0].StatusIDs = []string{"triage", "todo", "done"}
+	wi = planWorkflows(p, issues, keptWorkflows(p.Workflows, issues), states, 0, nil)
+	if work := wi.workflows[0]; !work.isDefault || !work.enabled || !work.entry["triage"] {
+		t.Fatalf("work = default %v, enabled %v, entries %v", work.isDefault, work.enabled, keys(work.entry))
+	}
+}
+
 func statusIDs(ss []Status) []string {
 	var out []string
 	for _, s := range ss {

@@ -133,6 +133,9 @@ func (pl *projectLoad) writeStates(ctx context.Context, tx pgx.Tx) error {
 		used[is.StatusID] = true
 	}
 	pl.kept = keptWorkflows(pl.project.Workflows, pl.issues)
+	if !hasIssueTypeUsage(pl.project.Workflows) {
+		pl.logf("%s: %s", pl.project.Key, noIssueTypeUsage)
+	}
 	ordered := orderStatuses(pl.project.Statuses, pl.project.Boards, withWorkflowStatuses(used, pl.kept))
 	if len(ordered) == 0 {
 		ordered = []Status{{ID: "", Name: "To Do", Category: "new"}}

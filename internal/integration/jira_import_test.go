@@ -167,6 +167,7 @@ func TestJiraImport(t *testing.T) {
 			{ID: "1006", Key: key(eng, 6), Number: 6, Summary: "Write tests", TypeName: "Sub-task", TypeIsSubtask: true, TypeLevel: -1, StatusID: "10", ParentKey: key(eng, 2), Created: day(3)},
 			{ID: "1007", Key: key(eng, 7), Number: 7, Summary: "Login fails", TypeName: "QA_Bugs", TypeIsSubtask: true, TypeLevel: -1, StatusID: "10", ParentKey: key(eng, 2), Created: day(3)},
 			{ID: "1008", Key: key(eng, 8), Number: 8, Summary: "Crash on start", TypeName: "Bug", StatusID: "10", Created: day(5)},
+			{ID: "1009", Key: key(eng, 9), Number: 9, Summary: "Profile page", TypeName: "Story", StatusID: "10", Created: day(5)},
 		},
 		ops: {{ID: "2001", Key: key(ops, 1), Number: 1, Summary: "Ops thing", TypeName: "Task", StatusID: "20", Created: day(1)}},
 	}
@@ -461,8 +462,8 @@ func TestJiraImport(t *testing.T) {
 		t.Fatalf("hidden-email user should be deactivated: %v %v", deactivated, err)
 	}
 
-	// Each Jira workflow becomes a workflow of its own. Work and Bugs each own three
-	// issues, so Work, the first, is the default: Start reaches In Progress from To Do
+	// Each Jira workflow becomes a workflow of its own. Work, whose types own the most
+	// issues (four to Bugs' three), is the default: Start reaches In Progress from To Do
 	// and Done and Finish leads on to Done. In Bugs, Won't Fix comes from To Do.
 	var states []struct {
 		ID   string `json:"id"`
@@ -504,7 +505,7 @@ func TestJiraImport(t *testing.T) {
 		}
 		typeList = append(typeList, fmt.Sprintf("%s=%s/%d", ty.Name, wf, ty.TaskCount))
 	}
-	if got := strings.Join(typeList, ","); got != "Story=Work/2,Bug=Bugs/2,Epic=Work/1,QA_Bugs=Bugs/1" {
+	if got := strings.Join(typeList, ","); got != "Story=Work/3,Bug=Bugs/2,Epic=Work/1,QA_Bugs=Bugs/1" {
 		t.Fatalf("task types = %s (name=workflow/tasks)", got)
 	}
 	if len(taskTypes) != 4 || taskTypes[1].Color != "#EF4444" {
@@ -512,7 +513,7 @@ func TestJiraImport(t *testing.T) {
 	}
 	// As in Jira, a subtask follows its own type's workflow: QA_Bugs is a type of its
 	// own. A plain sub-task, whose type no workflow claims, takes its parent's type.
-	for num, want := range map[int]string{1: "Epic", 2: "Story", 5: "Bug", 6: "Story", 7: "QA_Bugs", 8: "Bug"} {
+	for num, want := range map[int]string{1: "Epic", 2: "Story", 5: "Bug", 6: "Story", 7: "QA_Bugs", 8: "Bug", 9: "Story"} {
 		var task struct {
 			TaskType *struct {
 				Name string `json:"name"`

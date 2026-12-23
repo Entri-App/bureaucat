@@ -56,6 +56,12 @@ type ProjectPlan struct {
 // follows the project's default workflow.
 const noIssueTypeUsage = "snapshot has no issue type usage; re-run fetch for per-type workflows"
 
+// hasIssueTypeUsage reports whether the snapshot recorded which issue types use the
+// workflows; a project without workflows needs none.
+func hasIssueTypeUsage(wfs []Workflow) bool {
+	return len(wfs) == 0 || slices.ContainsFunc(wfs, func(wf Workflow) bool { return len(wf.IssueTypes) > 0 })
+}
+
 // WorkflowPlan describes a workflow made from a Jira workflow; see WorkflowResult.
 type WorkflowPlan WorkflowResult
 
@@ -206,7 +212,7 @@ func Plan(dir string, projects []string) (*PlanReport, error) {
 			})
 		}
 		wi := planWorkflows(p, typed, kept, ordered, def, site.Fields.StoryPoints)
-		if len(p.Workflows) > 0 && !slices.ContainsFunc(p.Workflows, func(wf Workflow) bool { return len(wf.IssueTypes) > 0 }) {
+		if !hasIssueTypeUsage(p.Workflows) {
 			pp.Warnings = append(pp.Warnings, noIssueTypeUsage)
 		}
 		for _, w := range wi.workflows {

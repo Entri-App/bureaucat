@@ -466,6 +466,11 @@ func planWorkflows(p *Project, issues []*Issue, kept []Workflow, states []Status
 				w.edges = append(w.edges, e)
 			}
 		}
+		// New tasks start in the default state. When the Jira workflow lacks it, it has no
+		// way out, so it counts as used and the workflow is saved switched off.
+		if w.isDefault && !g.statuses[defStatus] {
+			used[i][defStatus] = true
+		}
 		var usedStates []Status
 		for _, s := range states {
 			if used[i][s.ID] {
