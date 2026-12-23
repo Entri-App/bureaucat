@@ -142,11 +142,11 @@ func CheckEntry(ctx context.Context, q store.Querier, wf Workflow, stateID uuid.
 	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("the %q workflow does not allow new tasks to start in %q", wf.Name, st.Name)}
 }
 
-// CheckTypeChange verifies a task whose type changes may follow wf, the new type's
-// workflow, from stateID: wf must use the state, and when the same change picks the
-// state (picked) it must be one of wf's start states. The task re-enters there, so
-// no transition is checked.
-func CheckTypeChange(ctx context.Context, q store.Querier, wf Workflow, stateID uuid.UUID, picked bool) error {
+// CheckTypeChange verifies a task may switch to wf, the new type's workflow, in
+// stateID (the state it ends up in): when wf is enforced that must be one of its
+// start states. The caller skips it when the task already follows wf. The task
+// re-enters there, so no transition is checked.
+func CheckTypeChange(ctx context.Context, q store.Querier, wf Workflow, stateID uuid.UUID) error {
 	if wf.ID == uuid.Nil || !wf.Enabled {
 		return nil
 	}
@@ -154,10 +154,13 @@ func CheckTypeChange(ctx context.Context, q store.Querier, wf Workflow, stateID 
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if err == nil && (!picked || ws.IsEntry) {
+	if err == nil && ws.IsEntry {
 		return nil
 	}
 	st, _ := q.GetProjectStateByID(ctx, stateID)
+	if err == nil {
+		return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("%q is not a start state of the %q workflow; pick one of its start states", st.Name, wf.Name)}
+	}
 	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("the %q workflow does not use the state %q; pick one of its start states", wf.Name, st.Name)}
 }
 
