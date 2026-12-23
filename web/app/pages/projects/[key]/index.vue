@@ -52,6 +52,13 @@ const activeTab = computed({
   },
 });
 
+// The workflow open in the Workflow tab. WorkflowList replaces a missing or unknown ?workflow=.
+const { summaries: workflowSummaries } = useWorkflow();
+const activeWorkflowId = computed(() => {
+  const id = route.query.workflow;
+  return typeof id === "string" && workflowSummaries[projectKey.value]?.some((w) => w.id === id) ? id : undefined;
+});
+
 const {
   currentProject,
   members,
@@ -975,7 +982,17 @@ onMounted(async () => {
 
             <!-- Workflow Tab -->
             <TabsContent v-if="isAdmin" value="workflow" class="mt-6">
-              <WorkflowEditor :project-key="projectKey" :states="states" :members="members" />
+              <div class="flex flex-col gap-6 xl:flex-row xl:items-start">
+                <WorkflowList :project-key="projectKey" />
+                <WorkflowEditor
+                  v-if="activeWorkflowId"
+                  class="min-w-0 flex-1"
+                  :project-key="projectKey"
+                  :workflow-id="activeWorkflowId"
+                  :states="states"
+                  :members="members"
+                />
+              </div>
             </TabsContent>
 
             <!-- Settings Tab -->
