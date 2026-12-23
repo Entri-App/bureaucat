@@ -147,6 +147,12 @@ func printPlan(rep *jiraimport.PlanReport) {
 			if len(p.WorkflowDueDate) > 0 {
 				fmt.Printf("    due date required to enter: %s\n", strings.Join(p.WorkflowDueDate, ", "))
 			}
+			if len(p.WorkflowAssignee) > 0 {
+				fmt.Printf("    assignee required to enter: %s\n", strings.Join(p.WorkflowAssignee, ", "))
+			}
+			if len(p.WorkflowEstimate) > 0 {
+				fmt.Printf("    estimate (story points) required to enter: %s\n", strings.Join(p.WorkflowEstimate, ", "))
+			}
 			for _, r := range p.WorkflowRules {
 				fmt.Printf("    rule not kept: %s\n", r)
 			}

@@ -246,8 +246,8 @@ func cycleDates(s Sprint, now time.Time) (time.Time, time.Time) {
 	return start, end
 }
 
-// latestSprint picks the sprint a task belongs to: a Bureaucat task is in one cycle,
-// while a Jira issue keeps every sprint it was carried over through.
+// latestSprint picks the sprint that becomes a task's current cycle: a Jira issue keeps
+// every sprint it was carried over through, and Bureaucat keeps the others as history.
 func latestSprint(ids []int64, sprints map[int64]Sprint) (int64, bool) {
 	var best Sprint
 	found := false

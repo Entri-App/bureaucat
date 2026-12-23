@@ -70,11 +70,13 @@ func TestJiraImport(t *testing.T) {
 
 	day := func(d int) time.Time { return time.Date(2026, 11, d, 9, 0, 0, 0, time.UTC) }
 	sprintStart, sprintEnd := day(1), day(15)
+	oldStart, oldEnd := day(-14), day(0)
 	points := 2.5
 	site := jiraimport.Site{
 		BaseURL:   "https://acme.atlassian.net",
 		FetchedAt: time.Now(),
 		Projects:  []string{eng, ops},
+		Fields:    jiraimport.SiteFields{StoryPoints: []string{"customfield_10026"}},
 		Users: map[string]jiraimport.User{
 			ada:    {AccountID: ada, DisplayName: "Ada Lead", Email: adaEmail, Active: true},
 			hidden: {AccountID: hidden, DisplayName: "Bo Dev", Active: true},
@@ -95,14 +97,17 @@ func TestJiraImport(t *testing.T) {
 				{ID: 8, Name: "Bugs only", Type: "kanban", FilterJQL: fmt.Sprintf("project = %s AND issuetype in (Bug) ORDER BY Rank ASC", eng)},
 				{ID: 9, Name: "Everyone", Type: "kanban", FilterJQL: fmt.Sprintf("project in (%s, %s) ORDER BY Rank ASC", eng, ops)},
 			},
-			Sprints:  []jiraimport.Sprint{{ID: 31, BoardID: 7, Name: "Sprint 31", State: "active", StartDate: &sprintStart, EndDate: &sprintEnd}},
+			Sprints: []jiraimport.Sprint{
+				{ID: 30, BoardID: 7, Name: "Sprint 30", State: "closed", StartDate: &oldStart, EndDate: &oldEnd},
+				{ID: 31, BoardID: 7, Name: "Sprint 31", State: "active", StartDate: &sprintStart, EndDate: &sprintEnd},
+			},
 			Versions: []jiraimport.Version{{ID: "500", Name: "v1.0", Released: true}},
 			// A work workflow and a bug workflow that share To Do.
 			Workflows: []jiraimport.Workflow{
 				{Name: "Work", StatusIDs: []string{"10", "11", "12"}, Transitions: []jiraimport.Transition{
 					{Name: "Create", Initial: true, ToID: "10"},
 					{Name: "Start", ToID: "11", Rules: []string{"fieldRequired duedate"}},
-					{Name: "Finish", FromIDs: []string{"11"}, ToID: "12"},
+					{Name: "Finish", FromIDs: []string{"11"}, ToID: "12", Rules: []string{"fieldRequired assignee,customfield_10026"}},
 				}},
 				{Name: "Bugs", StatusIDs: []string{"10", "13"}, Transitions: []jiraimport.Transition{
 					{Name: "Create", Initial: true, ToID: "10"},
@@ -120,7 +125,7 @@ func TestJiraImport(t *testing.T) {
 			{
 				ID: "1001", Key: key(eng, 1), Number: 1, Summary: "Epic one", TypeName: "Epic", StatusID: "11",
 				PriorityName: "High", ReporterID: ada, Labels: []string{"backend"}, Components: []string{"API"},
-				FixVersionIDs: []string{"500"}, SprintIDs: []int64{31}, StoryPoints: &points, Created: day(1), Updated: day(3),
+				FixVersionIDs: []string{"500"}, SprintIDs: []int64{30, 31}, StoryPoints: &points, Created: day(1), Updated: day(3),
 				DescriptionHTML: `<p>See <img src="/rest/api/3/attachment/content/900" alt="shot.png"> and <a href="/browse/` + key(ops, 1) + `">ops</a></p>`,
 				Links: []jiraimport.IssueLink{
 					{TypeName: "Blocks", Phrase: "blocks", Outward: true, TargetKey: key(eng, 2)},
@@ -193,15 +198,18 @@ func TestJiraImport(t *testing.T) {
 
 	admin := env.admin
 	var one struct {
-		Title       string    `json:"title"`
-		Description *string   `json:"description"`
-		StateName   string    `json:"state_name"`
-		StateType   string    `json:"state_type"`
-		Priority    int       `json:"priority"`
-		Estimate    *int      `json:"estimate"`
-		CycleTitle  *string   `json:"cycle_title"`
-		CreatedAt   time.Time `json:"created_at"`
-		Labels      []struct {
+		Title       string  `json:"title"`
+		Description *string `json:"description"`
+		StateName   string  `json:"state_name"`
+		StateType   string  `json:"state_type"`
+		Priority    int     `json:"priority"`
+		Estimate    *int    `json:"estimate"`
+		CycleTitle  *string `json:"cycle_title"`
+		PastCycles  []struct {
+			Title string `json:"title"`
+		} `json:"past_cycles"`
+		CreatedAt time.Time `json:"created_at"`
+		Labels    []struct {
 			Name string `json:"name"`
 		} `json:"labels"`
 		Modules []struct {
@@ -210,7 +218,8 @@ func TestJiraImport(t *testing.T) {
 	}
 	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/tasks/1", eng), nil, http.StatusOK, &one)
 	if one.Title != "Epic one" || one.StateName != "In Progress" || one.StateType != "started" || one.Priority != 3 ||
-		one.Estimate == nil || *one.Estimate != 3 || one.CycleTitle == nil || *one.CycleTitle != "Sprint 31" || !one.CreatedAt.Equal(day(1)) {
+		one.Estimate == nil || *one.Estimate != 3 || one.CycleTitle == nil || *one.CycleTitle != "Sprint 31" || !one.CreatedAt.Equal(day(1)) ||
+		len(one.PastCycles) != 1 || one.PastCycles[0].Title != "Sprint 30" {
 		t.Fatalf("task 1 = %+v", one)
 	}
 	var labels []string
@@ -457,9 +466,11 @@ func TestJiraImport(t *testing.T) {
 		Configured bool `json:"configured"`
 		Enabled    bool `json:"enabled"`
 		States     []struct {
-			StateID         string `json:"state_id"`
-			IsEntry         bool   `json:"is_entry"`
-			RequiresDueDate bool   `json:"requires_due_date"`
+			StateID          string `json:"state_id"`
+			IsEntry          bool   `json:"is_entry"`
+			RequiresDueDate  bool   `json:"requires_due_date"`
+			RequiresAssignee bool   `json:"requires_assignee"`
+			RequiresEstimate bool   `json:"requires_estimate"`
 		} `json:"states"`
 		Transitions []struct {
 			From string `json:"from_state_id"`
@@ -481,14 +492,17 @@ func TestJiraImport(t *testing.T) {
 		got != "Done>In Progress,In Progress>Done,To Do>In Progress,To Do>Won't Fix" {
 		t.Fatalf("workflow = %+v, moves %s, entries %v", wf, got, entries)
 	}
-	// Jira's due date rule on Start becomes In Progress requiring a due date.
+	// Jira's due date rule on Start becomes In Progress requiring a due date; the assignee
+	// and story points rule on Finish becomes Done requiring an assignee and an estimate.
 	if r := res.Projects[0]; r.WorkflowTransitions != 4 || !r.WorkflowEnforced || len(r.WorkflowRulesNotKept) != 0 ||
-		strings.Join(r.WorkflowDueDateStates, ",") != "In Progress" {
+		strings.Join(r.WorkflowDueDateStates, ",") != "In Progress" ||
+		strings.Join(r.WorkflowAssigneeStates, ",") != "Done" || strings.Join(r.WorkflowEstimateStates, ",") != "Done" {
 		t.Fatalf("workflow result = %+v", r)
 	}
 	for _, s := range wf.States {
-		if s.RequiresDueDate != (stateName[s.StateID] == "In Progress") {
-			t.Fatalf("state %s requires due date = %v", stateName[s.StateID], s.RequiresDueDate)
+		name := stateName[s.StateID]
+		if s.RequiresDueDate != (name == "In Progress") || s.RequiresAssignee != (name == "Done") || s.RequiresEstimate != (name == "Done") {
+			t.Fatalf("state %s requires due date %v, assignee %v, estimate %v", name, s.RequiresDueDate, s.RequiresAssignee, s.RequiresEstimate)
 		}
 	}
 	admin.must(t, http.MethodPatch, fmt.Sprintf("/projects/%s/tasks/2", eng), map[string]any{"state_id": stateID["Done"]}, http.StatusUnprocessableEntity, nil)

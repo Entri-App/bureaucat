@@ -626,6 +626,7 @@ onDataChanged(() => {
             :task-id="task.id"
             :cycle-id="task.cycle_id"
             :cycle-title="task.cycle_title"
+            :past-cycles="task.past_cycles"
             :can-edit="canEditRelations"
             dense
             @refresh="onRelationChanged"
