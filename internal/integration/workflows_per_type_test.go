@@ -447,3 +447,62 @@ func TestTaskWithDeletedTypeIsRefused(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestRemapRacesDefaultSwap(t *testing.T) {
+	t.Parallel()
+	p := newProject(t)
+	s := stateIDs(t, p)
+	var all []uuid.UUID
+	for _, id := range s {
+		all = append(all, id)
+	}
+
+	// Two enabled workflows that use every state, so neither guard refuses. D has the
+	// lower id: swapping to T locks D then T, the order a NULL→T remap must not invert.
+	a := p.createWorkflow(t, "A", linearGraph(all...))
+	b := p.createWorkflow(t, "B", linearGraph(all...))
+	d, tw := a, b
+	if strings.Compare(b.String(), a.String()) < 0 {
+		d, tw = b, a
+	}
+	for _, id := range []uuid.UUID{d, tw} {
+		env.admin.must(t, http.MethodPut, p.path("/workflows/%s/enabled", id), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	}
+
+	const n = 10
+	types := make([]uuid.UUID, n)
+	for i := range types {
+		var tt taskTypeBody
+		env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": fmt.Sprintf("Type %d", i)}, http.StatusCreated, &tt)
+		types[i] = tt.ID
+		env.admin.createTask(t, p, map[string]any{"task_type_id": tt.ID.String(), "state_id": all[0].String()})
+	}
+
+	ok := func(what string, status int, res []byte) {
+		if status == http.StatusOK || (status == http.StatusConflict && strings.Contains(string(res), "workflow does not use")) {
+			return
+		}
+		t.Errorf("%s: %d %s", what, status, res)
+	}
+	for round := 0; round < 3; round++ {
+		env.admin.must(t, http.MethodPut, p.path("/workflows/%s/default", d), nil, http.StatusOK, nil)
+		for _, id := range types {
+			env.admin.must(t, http.MethodPatch, p.path("/task-types/%s", id), map[string]any{"workflow_id": nil}, http.StatusOK, nil)
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(2)
+			go func(typeID uuid.UUID) {
+				defer wg.Done()
+				status, res := env.admin.call(http.MethodPatch, p.path("/task-types/%s", typeID), map[string]any{"workflow_id": tw})
+				ok("remap", status, res)
+			}(types[i])
+			go func(target uuid.UUID) {
+				defer wg.Done()
+				status, res := env.admin.call(http.MethodPut, p.path("/workflows/%s/default", target), nil)
+				ok("set default", status, res)
+			}([]uuid.UUID{tw, d}[i%2])
+		}
+		wg.Wait()
+	}
+}
