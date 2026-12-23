@@ -12,11 +12,18 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const addTasksToCycle = `-- name: AddTasksToCycle :exec
+const addTasksToCycle = `-- name: AddTasksToCycle :execrows
 INSERT INTO cycle_tasks (cycle_id, task_id, added_by)
-SELECT $1::uuid, tid, $2::uuid
-FROM unnest($3::uuid[]) AS tid
-ON CONFLICT DO NOTHING
+SELECT $1::uuid, ids.tid, $2::uuid
+FROM unnest($3::uuid[]) AS ids(tid)
+WHERE NOT EXISTS (
+    SELECT 1 FROM cycle_tasks other
+    WHERE other.task_id = ids.tid AND other.is_current AND other.cycle_id <> $1::uuid
+)
+ON CONFLICT (cycle_id, task_id) DO UPDATE
+SET is_current = TRUE,
+    added_by = CASE WHEN cycle_tasks.is_current THEN cycle_tasks.added_by ELSE EXCLUDED.added_by END,
+    added_at = CASE WHEN cycle_tasks.is_current THEN cycle_tasks.added_at ELSE NOW() END
 `
 
 type AddTasksToCycleParams struct {
@@ -25,9 +32,15 @@ type AddTasksToCycleParams struct {
 	TaskIds []uuid.UUID `json:"task_ids"`
 }
 
-func (q *Queries) AddTasksToCycle(ctx context.Context, arg AddTasksToCycleParams) error {
-	_, err := q.db.Exec(ctx, addTasksToCycle, arg.CycleID, arg.AddedBy, arg.TaskIds)
-	return err
+// Makes each task current in the cycle, unless it is current in another one: a task
+// the cycle kept as history becomes current again. Returns how many tasks are now
+// current in the cycle; the one-current index refuses a concurrent add elsewhere.
+func (q *Queries) AddTasksToCycle(ctx context.Context, arg AddTasksToCycleParams) (int64, error) {
+	result, err := q.db.Exec(ctx, addTasksToCycle, arg.CycleID, arg.AddedBy, arg.TaskIds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const checkCycleOverlap = `-- name: CheckCycleOverlap :one
@@ -122,19 +135,20 @@ WHERE ct.cycle_id = c.id
   AND ct.task_id = ANY($1::uuid[])
   AND ct.cycle_id <> $2::uuid
   AND ct.is_current
-  AND c.end_date < CURRENT_DATE
+  AND c.end_date < $3::date
 `
 
 type EndPastCycleMembershipsParams struct {
 	TaskIds []uuid.UUID `json:"task_ids"`
 	CycleID uuid.UUID   `json:"cycle_id"`
+	Today   pgtype.Date `json:"today"`
 }
 
 // ==================== CYCLE TASKS ====================
 // Keeps a task's membership in a cycle that has ended as history, so the task can join
 // another cycle: Jira's carry-over of unfinished work.
 func (q *Queries) EndPastCycleMemberships(ctx context.Context, arg EndPastCycleMembershipsParams) error {
-	_, err := q.db.Exec(ctx, endPastCycleMemberships, arg.TaskIds, arg.CycleID)
+	_, err := q.db.Exec(ctx, endPastCycleMemberships, arg.TaskIds, arg.CycleID, arg.Today)
 	return err
 }
 
@@ -185,10 +199,12 @@ func (q *Queries) GetCycleByID(ctx context.Context, id uuid.UUID) (GetCycleByIDR
 const getCycleMetrics = `-- name: GetCycleMetrics :one
 SELECT
     COUNT(*)::int                                                         AS total,
-    COUNT(*) FILTER (WHERE ps.state_type = 'completed')::int             AS completed,
-    COUNT(*) FILTER (WHERE ps.state_type = 'started')::int               AS in_progress,
-    COUNT(*) FILTER (WHERE ps.state_type IN ('backlog', 'unstarted'))::int AS todo,
-    COUNT(*) FILTER (WHERE ps.state_type = 'cancelled')::int             AS cancelled
+    COUNT(*) FILTER (WHERE ps.state_type = 'completed' AND ct.is_current)::int             AS completed,
+    COUNT(*) FILTER (WHERE ps.state_type = 'started' AND ct.is_current)::int               AS in_progress,
+    COUNT(*) FILTER (WHERE ps.state_type IN ('backlog', 'unstarted') AND ct.is_current)::int AS todo,
+    COUNT(*) FILTER (WHERE ps.state_type = 'cancelled' AND ct.is_current)::int             AS cancelled,
+    -- Carried over to a later cycle: not finished in this one, whatever their state now.
+    COUNT(*) FILTER (WHERE NOT ct.is_current)::int                       AS carried_over
 FROM cycle_tasks ct
 JOIN tasks t ON ct.task_id = t.id AND t.deleted_at IS NULL
 JOIN project_states ps ON t.state_id = ps.id
@@ -196,11 +212,12 @@ WHERE ct.cycle_id = $1
 `
 
 type GetCycleMetricsRow struct {
-	Total      int32 `json:"total"`
-	Completed  int32 `json:"completed"`
-	InProgress int32 `json:"in_progress"`
-	Todo       int32 `json:"todo"`
-	Cancelled  int32 `json:"cancelled"`
+	Total       int32 `json:"total"`
+	Completed   int32 `json:"completed"`
+	InProgress  int32 `json:"in_progress"`
+	Todo        int32 `json:"todo"`
+	Cancelled   int32 `json:"cancelled"`
+	CarriedOver int32 `json:"carried_over"`
 }
 
 func (q *Queries) GetCycleMetrics(ctx context.Context, cycleID uuid.UUID) (GetCycleMetricsRow, error) {
@@ -212,6 +229,7 @@ func (q *Queries) GetCycleMetrics(ctx context.Context, cycleID uuid.UUID) (GetCy
 		&i.InProgress,
 		&i.Todo,
 		&i.Cancelled,
+		&i.CarriedOver,
 	)
 	return i, err
 }
@@ -223,7 +241,7 @@ SELECT ps.id AS state_id, ps.name AS state_name, ps.color AS state_color,
 FROM cycle_tasks ct
 JOIN tasks t ON ct.task_id = t.id AND t.deleted_at IS NULL
 JOIN project_states ps ON t.state_id = ps.id
-WHERE ct.cycle_id = $1
+WHERE ct.cycle_id = $1 AND ct.is_current
 GROUP BY ps.id, ps.name, ps.color, ps.state_type, ps.position
 ORDER BY ps.position ASC
 `
@@ -286,7 +304,7 @@ JOIN projects p ON c.project_id = p.id AND p.deleted_at IS NULL
 JOIN project_access pa ON pa.project_id = p.id AND pa.user_id = $1
 LEFT JOIN LATERAL (
     SELECT COUNT(*)                                                          AS total_tasks,
-           COUNT(*) FILTER (WHERE ps.state_type = 'completed')              AS completed_tasks
+           COUNT(*) FILTER (WHERE ps.state_type = 'completed' AND ct.is_current) AS completed_tasks
     FROM cycle_tasks ct
     JOIN tasks t ON ct.task_id = t.id AND t.deleted_at IS NULL
     JOIN project_states ps ON t.state_id = ps.id
@@ -496,8 +514,9 @@ SELECT c.id, c.project_id, c.title, c.description, c.start_date, c.end_date,
        COALESCE(stats.completed_tasks, 0)::int AS completed_tasks
 FROM cycles c
 LEFT JOIN LATERAL (
+    -- A task carried over to a later cycle counts here but never as completed.
     SELECT COUNT(*)                                                          AS total_tasks,
-           COUNT(*) FILTER (WHERE ps.state_type = 'completed')              AS completed_tasks
+           COUNT(*) FILTER (WHERE ps.state_type = 'completed' AND ct.is_current) AS completed_tasks
     FROM cycle_tasks ct
     JOIN tasks t ON ct.task_id = t.id AND t.deleted_at IS NULL
     JOIN project_states ps ON t.state_id = ps.id
@@ -643,10 +662,10 @@ WHERE t.project_id = $1 AND t.deleted_at IS NULL
   -- A task whose cycle has ended can be carried over to another.
   AND NOT EXISTS (
       SELECT 1 FROM cycle_tasks ct JOIN cycles c ON c.id = ct.cycle_id
-      WHERE ct.task_id = t.id AND ct.is_current AND c.end_date >= CURRENT_DATE
+      WHERE ct.task_id = t.id AND ct.is_current AND c.end_date >= $3::date
   )
-  AND ($3::text IS NULL
-       OR t.title ILIKE '%' || $3 || '%')
+  AND ($4::text IS NULL
+       OR t.title ILIKE '%' || $4 || '%')
 ORDER BY t.created_at DESC
 LIMIT $2
 `
@@ -654,6 +673,7 @@ LIMIT $2
 type ListUnassignedProjectTasksParams struct {
 	ProjectID uuid.UUID   `json:"project_id"`
 	Limit     int32       `json:"limit"`
+	Today     pgtype.Date `json:"today"`
 	Search    pgtype.Text `json:"search"`
 }
 
@@ -671,7 +691,12 @@ type ListUnassignedProjectTasksRow struct {
 }
 
 func (q *Queries) ListUnassignedProjectTasks(ctx context.Context, arg ListUnassignedProjectTasksParams) ([]ListUnassignedProjectTasksRow, error) {
-	rows, err := q.db.Query(ctx, listUnassignedProjectTasks, arg.ProjectID, arg.Limit, arg.Search)
+	rows, err := q.db.Query(ctx, listUnassignedProjectTasks,
+		arg.ProjectID,
+		arg.Limit,
+		arg.Today,
+		arg.Search,
+	)
 	if err != nil {
 		return nil, err
 	}

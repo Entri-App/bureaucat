@@ -189,7 +189,7 @@ func New(devMode bool, dbURL string, authConfig AuthConfig, distFS fs.FS) (*Serv
 		srv.viewHandler = handlers.NewViewHandler(srv.store)
 		srv.commentHandler = handlers.NewCommentHandler(srv.store, srv.pool, srv.activityService, srv.notificationService)
 		srv.attachmentHandler = handlers.NewAttachmentHandler(srv.store, uploadService)
-		srv.cycleHandler = handlers.NewCycleHandler(srv.store)
+		srv.cycleHandler = handlers.NewCycleHandler(srv.store, srv.pool)
 		srv.moduleHandler = handlers.NewModuleHandler(srv.store)
 		srv.settingsHandler = handlers.NewSettingsHandler(srv.store)
 		srv.oauthHandler = handlers.NewOAuthHandler(srv.store, srv.authManager, srv.authHandler, devMode)

@@ -36,7 +36,10 @@ type Querier interface {
 	// ==================== REACTIONS ====================
 	// Inserts unless the task already carries max_emojis distinct emojis and this one is new.
 	AddTaskReaction(ctx context.Context, arg AddTaskReactionParams) (int64, error)
-	AddTasksToCycle(ctx context.Context, arg AddTasksToCycleParams) error
+	// Makes each task current in the cycle, unless it is current in another one: a task
+	// the cycle kept as history becomes current again. Returns how many tasks are now
+	// current in the cycle; the one-current index refuses a concurrent add elsewhere.
+	AddTasksToCycle(ctx context.Context, arg AddTasksToCycleParams) (int64, error)
 	// Adds the user to each live project with the given role, plus each project's workspace.
 	AddUserToDefaultProjects(ctx context.Context, arg AddUserToDefaultProjectsParams) error
 	AddWebhookProject(ctx context.Context, arg AddWebhookProjectParams) error

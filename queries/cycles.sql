@@ -35,8 +35,9 @@ SELECT c.id, c.project_id, c.title, c.description, c.start_date, c.end_date,
        COALESCE(stats.completed_tasks, 0)::int AS completed_tasks
 FROM cycles c
 LEFT JOIN LATERAL (
+    -- A task carried over to a later cycle counts here but never as completed.
     SELECT COUNT(*)                                                          AS total_tasks,
-           COUNT(*) FILTER (WHERE ps.state_type = 'completed')              AS completed_tasks
+           COUNT(*) FILTER (WHERE ps.state_type = 'completed' AND ct.is_current) AS completed_tasks
     FROM cycle_tasks ct
     JOIN tasks t ON ct.task_id = t.id AND t.deleted_at IS NULL
     JOIN project_states ps ON t.state_id = ps.id
@@ -68,7 +69,7 @@ JOIN projects p ON c.project_id = p.id AND p.deleted_at IS NULL
 JOIN project_access pa ON pa.project_id = p.id AND pa.user_id = $1
 LEFT JOIN LATERAL (
     SELECT COUNT(*)                                                          AS total_tasks,
-           COUNT(*) FILTER (WHERE ps.state_type = 'completed')              AS completed_tasks
+           COUNT(*) FILTER (WHERE ps.state_type = 'completed' AND ct.is_current) AS completed_tasks
     FROM cycle_tasks ct
     JOIN tasks t ON ct.task_id = t.id AND t.deleted_at IS NULL
     JOIN project_states ps ON t.state_id = ps.id
@@ -99,13 +100,23 @@ WHERE ct.cycle_id = c.id
   AND ct.task_id = ANY(sqlc.arg('task_ids')::uuid[])
   AND ct.cycle_id <> sqlc.arg('cycle_id')::uuid
   AND ct.is_current
-  AND c.end_date < CURRENT_DATE;
+  AND c.end_date < sqlc.arg('today')::date;
 
--- name: AddTasksToCycle :exec
+-- name: AddTasksToCycle :execrows
+-- Makes each task current in the cycle, unless it is current in another one: a task
+-- the cycle kept as history becomes current again. Returns how many tasks are now
+-- current in the cycle; the one-current index refuses a concurrent add elsewhere.
 INSERT INTO cycle_tasks (cycle_id, task_id, added_by)
-SELECT sqlc.arg('cycle_id')::uuid, tid, sqlc.arg('added_by')::uuid
-FROM unnest(sqlc.arg('task_ids')::uuid[]) AS tid
-ON CONFLICT DO NOTHING;
+SELECT sqlc.arg('cycle_id')::uuid, ids.tid, sqlc.arg('added_by')::uuid
+FROM unnest(sqlc.arg('task_ids')::uuid[]) AS ids(tid)
+WHERE NOT EXISTS (
+    SELECT 1 FROM cycle_tasks other
+    WHERE other.task_id = ids.tid AND other.is_current AND other.cycle_id <> sqlc.arg('cycle_id')::uuid
+)
+ON CONFLICT (cycle_id, task_id) DO UPDATE
+SET is_current = TRUE,
+    added_by = CASE WHEN cycle_tasks.is_current THEN cycle_tasks.added_by ELSE EXCLUDED.added_by END,
+    added_at = CASE WHEN cycle_tasks.is_current THEN cycle_tasks.added_at ELSE NOW() END;
 
 -- name: RemoveTaskFromCycle :exec
 DELETE FROM cycle_tasks
@@ -150,7 +161,7 @@ WHERE t.project_id = $1 AND t.deleted_at IS NULL
   -- A task whose cycle has ended can be carried over to another.
   AND NOT EXISTS (
       SELECT 1 FROM cycle_tasks ct JOIN cycles c ON c.id = ct.cycle_id
-      WHERE ct.task_id = t.id AND ct.is_current AND c.end_date >= CURRENT_DATE
+      WHERE ct.task_id = t.id AND ct.is_current AND c.end_date >= sqlc.arg('today')::date
   )
   AND (sqlc.narg('search')::text IS NULL
        OR t.title ILIKE '%' || sqlc.narg('search') || '%')
@@ -160,10 +171,12 @@ LIMIT $2;
 -- name: GetCycleMetrics :one
 SELECT
     COUNT(*)::int                                                         AS total,
-    COUNT(*) FILTER (WHERE ps.state_type = 'completed')::int             AS completed,
-    COUNT(*) FILTER (WHERE ps.state_type = 'started')::int               AS in_progress,
-    COUNT(*) FILTER (WHERE ps.state_type IN ('backlog', 'unstarted'))::int AS todo,
-    COUNT(*) FILTER (WHERE ps.state_type = 'cancelled')::int             AS cancelled
+    COUNT(*) FILTER (WHERE ps.state_type = 'completed' AND ct.is_current)::int             AS completed,
+    COUNT(*) FILTER (WHERE ps.state_type = 'started' AND ct.is_current)::int               AS in_progress,
+    COUNT(*) FILTER (WHERE ps.state_type IN ('backlog', 'unstarted') AND ct.is_current)::int AS todo,
+    COUNT(*) FILTER (WHERE ps.state_type = 'cancelled' AND ct.is_current)::int             AS cancelled,
+    -- Carried over to a later cycle: not finished in this one, whatever their state now.
+    COUNT(*) FILTER (WHERE NOT ct.is_current)::int                       AS carried_over
 FROM cycle_tasks ct
 JOIN tasks t ON ct.task_id = t.id AND t.deleted_at IS NULL
 JOIN project_states ps ON t.state_id = ps.id
@@ -176,7 +189,7 @@ SELECT ps.id AS state_id, ps.name AS state_name, ps.color AS state_color,
 FROM cycle_tasks ct
 JOIN tasks t ON ct.task_id = t.id AND t.deleted_at IS NULL
 JOIN project_states ps ON t.state_id = ps.id
-WHERE ct.cycle_id = $1
+WHERE ct.cycle_id = $1 AND ct.is_current
 GROUP BY ps.id, ps.name, ps.color, ps.state_type, ps.position
 ORDER BY ps.position ASC;
 

@@ -24,9 +24,10 @@ func TestCycleCarryOver(t *testing.T) {
 		return c.ID
 	}
 	ended, current, next := newCycle("Ended", -20, -7), newCycle("Current", -6, 7), newCycle("Next", 8, 21)
-	add := func(cycle uuid.UUID, tk task) {
-		env.admin.must(t, http.MethodPost, p.path("/cycles/%s/tasks", cycle), map[string]any{"task_ids": []uuid.UUID{tk.ID}}, http.StatusOK, nil)
+	addExpect := func(cycle uuid.UUID, tk task, want int) {
+		env.admin.expect(t, http.MethodPost, p.path("/cycles/%s/tasks", cycle), map[string]any{"task_ids": []uuid.UUID{tk.ID}}, want)
 	}
+	add := func(cycle uuid.UUID, tk task) { addExpect(cycle, tk, http.StatusOK) }
 	cycleTasks := func(cycle uuid.UUID) []string {
 		var rows []struct {
 			TaskID string `json:"task_id"`
@@ -76,18 +77,54 @@ func TestCycleCarryOver(t *testing.T) {
 		t.Fatalf("the ended cycle should keep the carried task, has %v", ids)
 	}
 
-	// A cycle that has not ended still holds its task: adding it elsewhere changes nothing.
+	// A cycle that has not ended still holds its task: adding it elsewhere is refused.
 	if pickable(carried) {
 		t.Fatal("a task in a running cycle should not be offered")
 	}
-	add(next, carried)
+	addExpect(next, carried, http.StatusConflict)
 	if got := get(carried); *got.CycleID != current || len(cycleTasks(next)) != 0 {
 		t.Fatalf("task moved out of a running cycle: %+v", got)
+	}
+
+	// Finishing it in the new cycle does not count as finished in the ended one.
+	var states []struct {
+		ID        uuid.UUID `json:"id"`
+		StateType string    `json:"state_type"`
+	}
+	env.admin.must(t, http.MethodGet, p.path("/states"), nil, http.StatusOK, &states)
+	for _, st := range states {
+		if st.StateType == "completed" {
+			env.admin.must(t, http.MethodPatch, p.path("/tasks/%d", carried.TaskNumber), map[string]any{"state_id": st.ID}, http.StatusOK, nil)
+			break
+		}
+	}
+	var metrics struct {
+		Total          int `json:"total"`
+		Completed      int `json:"completed"`
+		CarriedOver    int `json:"carried_over"`
+		StateBreakdown []struct {
+			StateName string `json:"state_name"`
+			Count     int    `json:"count"`
+		} `json:"state_breakdown"`
+	}
+	env.admin.must(t, http.MethodGet, p.path("/cycles/%s/metrics", ended), nil, http.StatusOK, &metrics)
+	if metrics.Total != 1 || metrics.Completed != 0 || metrics.CarriedOver != 1 ||
+		len(metrics.StateBreakdown) != 1 || metrics.StateBreakdown[0].StateName != "Carried over" {
+		t.Fatalf("ended cycle metrics = %+v", metrics)
+	}
+	env.admin.must(t, http.MethodGet, p.path("/cycles/%s/metrics", current), nil, http.StatusOK, &metrics)
+	if metrics.Total != 1 || metrics.Completed != 1 || metrics.CarriedOver != 0 {
+		t.Fatalf("current cycle metrics = %+v", metrics)
 	}
 
 	// Removing it from its current cycle keeps its history.
 	env.admin.must(t, http.MethodDelete, p.path("/cycles/%s/tasks/%s", current, carried.ID), nil, http.StatusOK, nil)
 	if got := get(carried); got.CycleID != nil || len(got.PastCycles) != 1 {
 		t.Fatalf("after removal cycles = %+v", got)
+	}
+	// Adding it back to the cycle that kept it as history makes that its cycle again.
+	add(ended, carried)
+	if got := get(carried); got.CycleID == nil || *got.CycleID != ended || len(got.PastCycles) != 0 {
+		t.Fatalf("after re-adding to the ended cycle = %+v", got)
 	}
 }

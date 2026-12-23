@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/labstack/echo/v5"
 
 	"bureaucat/internal/auth"
@@ -18,11 +19,12 @@ import (
 // CycleHandler handles cycle-related endpoints.
 type CycleHandler struct {
 	store store.Querier
+	pool  *pgxpool.Pool
 }
 
 // NewCycleHandler creates a new cycle handler.
-func NewCycleHandler(s store.Querier) *CycleHandler {
-	return &CycleHandler{store: s}
+func NewCycleHandler(s store.Querier, pool *pgxpool.Pool) *CycleHandler {
+	return &CycleHandler{store: s, pool: pool}
 }
 
 const cycleDateLayout = "2006-01-02"
@@ -101,6 +103,7 @@ type CycleMetricsResponse struct {
 	InProgress     int                    `json:"in_progress"`
 	Todo           int                    `json:"todo"`
 	Cancelled      int                    `json:"cancelled"`
+	CarriedOver    int                    `json:"carried_over"` // carried over to a later cycle: in Total, never Completed
 	StateBreakdown []CycleStateBucket     `json:"state_breakdown"`
 	Assignees      []CycleAssigneeSummary `json:"assignees"`
 }
@@ -148,11 +151,17 @@ func dateToString(d pgtype.Date) string {
 
 // derivedCycleStatus returns "upcoming", "active", or "completed" based on the
 // current UTC date and the cycle's date range.
+// cycleToday is the date cycles are judged by: whether one has ended, both here and in
+// the queries that carry tasks over, so the two never disagree near midnight.
+func cycleToday() pgtype.Date {
+	return pgtype.Date{Time: time.Now().UTC().Truncate(24 * time.Hour), Valid: true}
+}
+
 func derivedCycleStatus(start, end pgtype.Date) string {
 	if !start.Valid || !end.Valid {
 		return "upcoming"
 	}
-	today := time.Now().UTC().Truncate(24 * time.Hour)
+	today := cycleToday().Time
 	s := start.Time.Truncate(24 * time.Hour)
 	e := end.Time.Truncate(24 * time.Hour)
 	switch {
@@ -619,6 +628,10 @@ func (h *CycleHandler) GetCycleMetrics(c *echo.Context) error {
 			Count:      int(b.TaskCount),
 		}
 	}
+	if m.CarriedOver > 0 {
+		// Carried-over tasks were not finished here, whatever their state is now.
+		buckets = append(buckets, CycleStateBucket{StateName: "Carried over", StateColor: "#94A3B8", StateType: "unstarted", Count: int(m.CarriedOver)})
+	}
 
 	assignees, err := h.store.ListCycleAssignees(ctx, cycleID)
 	if err != nil {
@@ -642,6 +655,7 @@ func (h *CycleHandler) GetCycleMetrics(c *echo.Context) error {
 		InProgress:     int(m.InProgress),
 		Todo:           int(m.Todo),
 		Cancelled:      int(m.Cancelled),
+		CarriedOver:    int(m.CarriedOver),
 		StateBreakdown: buckets,
 		Assignees:      summaries,
 	})
@@ -690,18 +704,36 @@ func (h *CycleHandler) AddCycleTasks(c *echo.Context) error {
 		return err
 	}
 
-	if err := h.store.EndPastCycleMemberships(ctx, store.EndPastCycleMembershipsParams{CycleID: cycleID, TaskIds: ids}); err != nil {
+	// Keeping ended memberships as history and adding the new ones happen together or not at all.
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to add tasks to cycle")
 	}
-	if err := h.store.AddTasksToCycle(ctx, store.AddTasksToCycleParams{
+	defer tx.Rollback(ctx)
+	q := store.New(tx)
+	if err := q.EndPastCycleMemberships(ctx, store.EndPastCycleMembershipsParams{CycleID: cycleID, TaskIds: ids, Today: cycleToday()}); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to add tasks to cycle")
+	}
+	added, err := q.AddTasksToCycle(ctx, store.AddTasksToCycleParams{
 		CycleID: cycleID,
 		TaskIds: ids,
 		AddedBy: userID,
-	}); err != nil {
-		return echo.NewHTTPError(http.StatusConflict, "one or more tasks are already in a cycle")
+	})
+	if isUniqueViolation(err) {
+		return echo.NewHTTPError(http.StatusConflict, "one or more tasks are already in a cycle that has not ended")
+	}
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to add tasks to cycle")
+	}
+	if added == 0 {
+		return echo.NewHTTPError(http.StatusConflict, "the tasks are already in a cycle that has not ended")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to add tasks to cycle")
 	}
 
-	return c.JSON(http.StatusOK, map[string]any{"added": len(ids)})
+	// added counts the tasks now in the cycle; the rest are in another cycle that has not ended.
+	return c.JSON(http.StatusOK, map[string]any{"added": added, "skipped": int64(len(ids)) - added})
 }
 
 // requireProjectTasks rejects the request unless every id is a live task in projectID.
@@ -777,6 +809,7 @@ func (h *CycleHandler) ListUnassignedTasks(c *echo.Context) error {
 		ProjectID: projectID,
 		Limit:     int32(limit),
 		Search:    searchParam,
+		Today:     cycleToday(),
 	})
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to list tasks")
