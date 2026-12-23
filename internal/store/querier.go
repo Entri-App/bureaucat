@@ -36,7 +36,6 @@ type Querier interface {
 	// ==================== REACTIONS ====================
 	// Inserts unless the task already carries max_emojis distinct emojis and this one is new.
 	AddTaskReaction(ctx context.Context, arg AddTaskReactionParams) (int64, error)
-	// ==================== CYCLE TASKS ====================
 	AddTasksToCycle(ctx context.Context, arg AddTasksToCycleParams) error
 	// Adds the user to each live project with the given role, plus each project's workspace.
 	AddUserToDefaultProjects(ctx context.Context, arg AddUserToDefaultProjectsParams) error
@@ -187,6 +186,10 @@ type Querier interface {
 	// Turns a subtask back into a top-level task, only if it belongs to parent_id.
 	DetachSubtask(ctx context.Context, arg DetachSubtaskParams) (int64, error)
 	DisableWebhook(ctx context.Context, arg DisableWebhookParams) error
+	// ==================== CYCLE TASKS ====================
+	// Keeps a task's membership in a cycle that has ended as history, so the task can join
+	// another cycle: Jira's carry-over of unfinished work.
+	EndPastCycleMemberships(ctx context.Context, arg EndPastCycleMembershipsParams) error
 	EnsureWorkspaceMember(ctx context.Context, arg EnsureWorkspaceMemberParams) error
 	FailPendingWebhookDeliveries(ctx context.Context, arg FailPendingWebhookDeliveriesParams) error
 	FilterWorkspaceProjectIDs(ctx context.Context, arg FilterWorkspaceProjectIDsParams) ([]uuid.UUID, error)
@@ -397,6 +400,8 @@ type Querier interface {
 	// Everyone involved with a task: its creator, current assignees, followers, and
 	// anyone who has commented (non-deleted comments). Used to fan out notifications.
 	ListTaskParticipants(ctx context.Context, taskID uuid.UUID) ([]uuid.UUID, error)
+	// The cycles a task was carried over from, latest first.
+	ListTaskPastCycles(ctx context.Context, taskID uuid.UUID) ([]ListTaskPastCyclesRow, error)
 	// The freshest state per PR URL, so a stale duplicate row can't hold back auto-close.
 	ListTaskPullRequestStates(ctx context.Context, taskID uuid.UUID) ([]string, error)
 	// One row per PR URL, in case two connections (or a deleted one) delivered the same PR.

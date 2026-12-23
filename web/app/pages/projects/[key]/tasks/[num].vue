@@ -970,6 +970,7 @@ onDataChanged(() => loadData(true));
                     :task-id="currentTask.id"
                     :cycle-id="currentTask.cycle_id"
                     :cycle-title="currentTask.cycle_title"
+                    :past-cycles="currentTask.past_cycles"
                     :can-edit="isMember"
                     @refresh="refreshTask"
                   />

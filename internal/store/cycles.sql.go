@@ -13,7 +13,6 @@ import (
 )
 
 const addTasksToCycle = `-- name: AddTasksToCycle :exec
-
 INSERT INTO cycle_tasks (cycle_id, task_id, added_by)
 SELECT $1::uuid, tid, $2::uuid
 FROM unnest($3::uuid[]) AS tid
@@ -26,7 +25,6 @@ type AddTasksToCycleParams struct {
 	TaskIds []uuid.UUID `json:"task_ids"`
 }
 
-// ==================== CYCLE TASKS ====================
 func (q *Queries) AddTasksToCycle(ctx context.Context, arg AddTasksToCycleParams) error {
 	_, err := q.db.Exec(ctx, addTasksToCycle, arg.CycleID, arg.AddedBy, arg.TaskIds)
 	return err
@@ -113,6 +111,31 @@ func (q *Queries) CreateCycle(ctx context.Context, arg CreateCycleParams) (Cycle
 		&i.DeletedAt,
 	)
 	return i, err
+}
+
+const endPastCycleMemberships = `-- name: EndPastCycleMemberships :exec
+
+UPDATE cycle_tasks ct
+SET is_current = FALSE
+FROM cycles c
+WHERE ct.cycle_id = c.id
+  AND ct.task_id = ANY($1::uuid[])
+  AND ct.cycle_id <> $2::uuid
+  AND ct.is_current
+  AND c.end_date < CURRENT_DATE
+`
+
+type EndPastCycleMembershipsParams struct {
+	TaskIds []uuid.UUID `json:"task_ids"`
+	CycleID uuid.UUID   `json:"cycle_id"`
+}
+
+// ==================== CYCLE TASKS ====================
+// Keeps a task's membership in a cycle that has ended as history, so the task can join
+// another cycle: Jira's carry-over of unfinished work.
+func (q *Queries) EndPastCycleMemberships(ctx context.Context, arg EndPastCycleMembershipsParams) error {
+	_, err := q.db.Exec(ctx, endPastCycleMemberships, arg.TaskIds, arg.CycleID)
+	return err
 }
 
 const getCycleByID = `-- name: GetCycleByID :one
@@ -242,7 +265,7 @@ func (q *Queries) GetCycleStateBreakdown(ctx context.Context, cycleID uuid.UUID)
 }
 
 const getTaskCycleID = `-- name: GetTaskCycleID :one
-SELECT cycle_id FROM cycle_tasks WHERE task_id = $1
+SELECT cycle_id FROM cycle_tasks WHERE task_id = $1 AND is_current
 `
 
 func (q *Queries) GetTaskCycleID(ctx context.Context, taskID uuid.UUID) (uuid.UUID, error) {
@@ -576,6 +599,40 @@ func (q *Queries) ListProjectCyclesAll(ctx context.Context, projectID uuid.UUID)
 	return items, nil
 }
 
+const listTaskPastCycles = `-- name: ListTaskPastCycles :many
+SELECT c.id, c.title
+FROM cycle_tasks ct
+JOIN cycles c ON c.id = ct.cycle_id AND c.deleted_at IS NULL
+WHERE ct.task_id = $1 AND NOT ct.is_current
+ORDER BY c.start_date DESC
+`
+
+type ListTaskPastCyclesRow struct {
+	ID    uuid.UUID `json:"id"`
+	Title string    `json:"title"`
+}
+
+// The cycles a task was carried over from, latest first.
+func (q *Queries) ListTaskPastCycles(ctx context.Context, taskID uuid.UUID) ([]ListTaskPastCyclesRow, error) {
+	rows, err := q.db.Query(ctx, listTaskPastCycles, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTaskPastCyclesRow{}
+	for rows.Next() {
+		var i ListTaskPastCyclesRow
+		if err := rows.Scan(&i.ID, &i.Title); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUnassignedProjectTasks = `-- name: ListUnassignedProjectTasks :many
 SELECT t.id, t.project_id, t.task_number, t.title, t.state_id, t.priority,
        p.project_key, ps.name AS state_name, ps.state_type, ps.color AS state_color
@@ -583,7 +640,11 @@ FROM tasks t
 JOIN projects p ON t.project_id = p.id
 JOIN project_states ps ON t.state_id = ps.id
 WHERE t.project_id = $1 AND t.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM cycle_tasks ct WHERE ct.task_id = t.id)
+  -- A task whose cycle has ended can be carried over to another.
+  AND NOT EXISTS (
+      SELECT 1 FROM cycle_tasks ct JOIN cycles c ON c.id = ct.cycle_id
+      WHERE ct.task_id = t.id AND ct.is_current AND c.end_date >= CURRENT_DATE
+  )
   AND ($3::text IS NULL
        OR t.title ILIKE '%' || $3 || '%')
 ORDER BY t.created_at DESC

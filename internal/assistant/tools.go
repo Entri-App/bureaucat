@@ -252,7 +252,7 @@ Automatic: a transition with is_auto true is never made by hand; right after a t
 		Params: []Param{pProject, pCycle, body("title", "string", "Title"), body("description", "string", "Description"),
 			body("start_date", "string", "YYYY-MM-DD"), body("end_date", "string", "YYYY-MM-DD")}},
 	{Name: "delete_cycle", Title: "Delete cycle", Description: "Delete a cycle (project member).", Method: http.MethodDelete, Path: pp + "/cycles/{cycle_id}", Confirm: true, Params: []Param{pProject, pCycle}},
-	{Name: "add_cycle_tasks", Title: "Add tasks to cycle", Description: "Add tasks to a cycle; a task can be in only one cycle (project member).", Method: http.MethodPost, Path: pp + "/cycles/{cycle_id}/tasks",
+	{Name: "add_cycle_tasks", Title: "Add tasks to cycle", Description: "Add tasks to a cycle; a task can be in only one cycle that has not ended (project member).", Method: http.MethodPost, Path: pp + "/cycles/{cycle_id}/tasks",
 		Params: []Param{pProject, pCycle, pTaskUUIDs}},
 	{Name: "remove_cycle_task", Title: "Remove task from cycle", Description: "Remove a task from a cycle (project member).", Method: http.MethodDelete, Path: pp + "/cycles/{cycle_id}/tasks/{task_id}",
 		Params: []Param{pProject, pCycle, pathStr("task_id", "Task UUID")}},

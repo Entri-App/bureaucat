@@ -89,6 +89,18 @@ WHERE project_id = $1
 
 -- ==================== CYCLE TASKS ====================
 
+-- name: EndPastCycleMemberships :exec
+-- Keeps a task's membership in a cycle that has ended as history, so the task can join
+-- another cycle: Jira's carry-over of unfinished work.
+UPDATE cycle_tasks ct
+SET is_current = FALSE
+FROM cycles c
+WHERE ct.cycle_id = c.id
+  AND ct.task_id = ANY(sqlc.arg('task_ids')::uuid[])
+  AND ct.cycle_id <> sqlc.arg('cycle_id')::uuid
+  AND ct.is_current
+  AND c.end_date < CURRENT_DATE;
+
 -- name: AddTasksToCycle :exec
 INSERT INTO cycle_tasks (cycle_id, task_id, added_by)
 SELECT sqlc.arg('cycle_id')::uuid, tid, sqlc.arg('added_by')::uuid
@@ -100,7 +112,15 @@ DELETE FROM cycle_tasks
 WHERE cycle_id = $1 AND task_id = $2;
 
 -- name: GetTaskCycleID :one
-SELECT cycle_id FROM cycle_tasks WHERE task_id = $1;
+SELECT cycle_id FROM cycle_tasks WHERE task_id = $1 AND is_current;
+
+-- name: ListTaskPastCycles :many
+-- The cycles a task was carried over from, latest first.
+SELECT c.id, c.title
+FROM cycle_tasks ct
+JOIN cycles c ON c.id = ct.cycle_id AND c.deleted_at IS NULL
+WHERE ct.task_id = $1 AND NOT ct.is_current
+ORDER BY c.start_date DESC;
 
 -- name: ListCycleTasks :many
 SELECT t.id, t.project_id, t.task_number, t.title, t.description, t.state_id, t.priority, t.estimate,
@@ -127,7 +147,11 @@ FROM tasks t
 JOIN projects p ON t.project_id = p.id
 JOIN project_states ps ON t.state_id = ps.id
 WHERE t.project_id = $1 AND t.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM cycle_tasks ct WHERE ct.task_id = t.id)
+  -- A task whose cycle has ended can be carried over to another.
+  AND NOT EXISTS (
+      SELECT 1 FROM cycle_tasks ct JOIN cycles c ON c.id = ct.cycle_id
+      WHERE ct.task_id = t.id AND ct.is_current AND c.end_date >= CURRENT_DATE
+  )
   AND (sqlc.narg('search')::text IS NULL
        OR t.title ILIKE '%' || sqlc.narg('search') || '%')
 ORDER BY t.created_at DESC
