@@ -138,27 +138,44 @@ func printPlan(rep *jiraimport.PlanReport) {
 			}
 			fmt.Printf("    %-32s -> %-32s %-10s %6d issues%s\n", s.JiraStatus, s.State, s.Type, s.Issues, def)
 		}
-		if len(p.Workflows) > 0 {
-			on := "enforced"
-			if !p.WorkflowEnforced {
-				on = "saved switched off: some states are in no Jira workflow"
+		if len(p.TaskTypes) > 0 {
+			fmt.Printf("  task types: %s\n", strings.Join(p.TaskTypes, ", "))
+		}
+		for _, w := range p.Workflows {
+			fmt.Printf("  %s\n", workflowPlanLine(w))
+			if len(w.DueDateStates) > 0 {
+				fmt.Printf("    due date required to enter: %s\n", strings.Join(w.DueDateStates, ", "))
 			}
-			fmt.Printf("  workflow from %s: %d allowed moves, %s\n", strings.Join(p.Workflows, " + "), p.WorkflowMoves, on)
-			if len(p.WorkflowDueDate) > 0 {
-				fmt.Printf("    due date required to enter: %s\n", strings.Join(p.WorkflowDueDate, ", "))
+			if len(w.AssigneeStates) > 0 {
+				fmt.Printf("    assignee required to enter: %s\n", strings.Join(w.AssigneeStates, ", "))
 			}
-			if len(p.WorkflowAssignee) > 0 {
-				fmt.Printf("    assignee required to enter: %s\n", strings.Join(p.WorkflowAssignee, ", "))
+			if len(w.EstimateStates) > 0 {
+				fmt.Printf("    estimate (story points) required to enter: %s\n", strings.Join(w.EstimateStates, ", "))
 			}
-			if len(p.WorkflowEstimate) > 0 {
-				fmt.Printf("    estimate (story points) required to enter: %s\n", strings.Join(p.WorkflowEstimate, ", "))
-			}
-			for _, r := range p.WorkflowRules {
+			for _, r := range w.RulesNotKept {
 				fmt.Printf("    rule not kept: %s\n", r)
 			}
 		}
 		fmt.Println()
 	}
+}
+
+// workflowPlanLine describes a planned workflow, e.g.
+// `workflow "Bugs" (Bug): 3 allowed moves, enforced, default`.
+func workflowPlanLine(w jiraimport.WorkflowPlan) string {
+	types := ""
+	if len(w.IssueTypes) > 0 {
+		types = " (" + strings.Join(w.IssueTypes, ", ") + ")"
+	}
+	on := "enforced"
+	if !w.Enforced {
+		on = "saved switched off: some of its tasks are in states it does not have"
+	}
+	def := ""
+	if w.Default {
+		def = ", default"
+	}
+	return fmt.Sprintf("workflow %q%s: %d allowed moves, %s%s", w.Name, types, w.Transitions, on, def)
 }
 
 func jiraImportCommand() *cli.Command {

@@ -24,36 +24,34 @@ type UserPlan struct {
 
 // ProjectPlan summarises one project.
 type ProjectPlan struct {
-	Key                string      `json:"key"`
-	Name               string      `json:"name"`
-	Issues             int         `json:"issues"`
-	Comments           int         `json:"comments"`
-	Attachments        int         `json:"attachments"`
-	AttachmentBytes    int64       `json:"attachment_bytes"`
-	MissingAttachments int         `json:"missing_attachments"`
-	HistoryChanges     int         `json:"history_changes"`        // Jira change entries
-	HistorySkipped     int         `json:"history_skipped_fields"` // changed fields left out (rank, resolution, ...)
-	BoardUsed          string      `json:"board_used,omitempty"`
-	BoardViews         []string    `json:"board_views,omitempty"` // narrowed boards saved as shared views
-	BoardsNotKept      []string    `json:"boards_not_kept,omitempty"`
-	States             []StatePlan `json:"states"`
-	Workflows          []string    `json:"workflows,omitempty"` // Jira workflows, merged into one
-	WorkflowMoves      int         `json:"workflow_transitions"`
-	WorkflowEnforced   bool        `json:"workflow_enforced"`
-	WorkflowRules      []string    `json:"workflow_rules_not_kept,omitempty"`
-	WorkflowDueDate    []string    `json:"workflow_due_date_states,omitempty"`
-	WorkflowAssignee   []string    `json:"workflow_assignee_states,omitempty"`
-	WorkflowEstimate   []string    `json:"workflow_estimate_states,omitempty"`
-	Cycles             int         `json:"cycles"`
-	Modules            int         `json:"modules"`
-	Labels             int         `json:"labels"`
-	Subtasks           int         `json:"subtasks"`
-	Epics              int         `json:"epics"`    // each becomes a module plus a task
-	InEpics            int         `json:"in_epics"` // work items placed in an epic's module
-	ParentsElsewhere   int         `json:"parents_in_other_projects"`
-	BlockLinks         int         `json:"block_links"`
-	OtherLinks         int         `json:"other_links"`
+	Key                string         `json:"key"`
+	Name               string         `json:"name"`
+	Issues             int            `json:"issues"`
+	Comments           int            `json:"comments"`
+	Attachments        int            `json:"attachments"`
+	AttachmentBytes    int64          `json:"attachment_bytes"`
+	MissingAttachments int            `json:"missing_attachments"`
+	HistoryChanges     int            `json:"history_changes"`        // Jira change entries
+	HistorySkipped     int            `json:"history_skipped_fields"` // changed fields left out (rank, resolution, ...)
+	BoardUsed          string         `json:"board_used,omitempty"`
+	BoardViews         []string       `json:"board_views,omitempty"` // narrowed boards saved as shared views
+	BoardsNotKept      []string       `json:"boards_not_kept,omitempty"`
+	States             []StatePlan    `json:"states"`
+	Workflows          []WorkflowPlan `json:"workflows,omitempty"` // one per Jira workflow in use
+	TaskTypes          []string       `json:"task_types,omitempty"`
+	Cycles             int            `json:"cycles"`
+	Modules            int            `json:"modules"`
+	Labels             int            `json:"labels"`
+	Subtasks           int            `json:"subtasks"`
+	Epics              int            `json:"epics"`    // each becomes a module plus a task
+	InEpics            int            `json:"in_epics"` // work items placed in an epic's module
+	ParentsElsewhere   int            `json:"parents_in_other_projects"`
+	BlockLinks         int            `json:"block_links"`
+	OtherLinks         int            `json:"other_links"`
 }
+
+// WorkflowPlan describes a workflow made from a Jira workflow; see WorkflowResult.
+type WorkflowPlan WorkflowResult
 
 // StatePlan shows how one Jira status becomes a state.
 type StatePlan struct {
@@ -107,6 +105,7 @@ func Plan(dir string, projects []string) (*PlanReport, error) {
 		labels := map[string]bool{}
 		sprints := map[int64]bool{}
 		epicKeys := map[string]bool{}
+		var typed []*Issue // what the workflows and task types need of each issue
 		if err := readIssues(dir, key, func(is *Issue) error {
 			if isEpic(is) {
 				epicKeys[is.Key] = true
@@ -117,6 +116,7 @@ func Plan(dir string, projects []string) (*PlanReport, error) {
 		}
 		err = readIssues(dir, key, func(is *Issue) error {
 			pp.Issues++
+			typed = append(typed, &Issue{Key: is.Key, TypeName: is.TypeName, TypeIsSubtask: is.TypeIsSubtask, StatusID: is.StatusID, ParentKey: is.ParentKey})
 			pp.Comments += len(is.Comments)
 			pp.HistoryChanges += len(is.History)
 			for _, ch := range is.History {
@@ -189,7 +189,8 @@ func Plan(dir string, projects []string) (*PlanReport, error) {
 			pp.BoardViews = append(pp.BoardViews, v.Name)
 		}
 		pp.BoardsNotKept = notKept
-		ordered := orderStatuses(p.Statuses, p.Boards, withWorkflowStatuses(used, p.Workflows))
+		kept := keptWorkflows(p.Workflows, typed)
+		ordered := orderStatuses(p.Statuses, p.Boards, withWorkflowStatuses(used, kept))
 		names := uniqueStateNames(ordered)
 		def := defaultStateIndex(ordered)
 		for i, s := range ordered {
@@ -198,34 +199,12 @@ func Plan(dir string, projects []string) (*PlanReport, error) {
 				Default: i == def, Issues: perStatus[s.ID],
 			})
 		}
-		if len(p.Workflows) > 0 {
-			g := mergeWorkflows(p.Workflows, site.Fields.StoryPoints)
-			kept := map[string]bool{}
-			for _, s := range ordered {
-				kept[s.ID] = true
-			}
-			for _, wf := range p.Workflows {
-				pp.Workflows = append(pp.Workflows, wf.Name)
-			}
-			for _, e := range g.edges {
-				if kept[e[0]] && kept[e[1]] {
-					pp.WorkflowMoves++
-				}
-			}
-			pp.WorkflowEnforced = workflowEnforceable(g, ordered)
-			for _, st := range ordered {
-				req := g.required[st.ID]
-				if req.DueDate {
-					pp.WorkflowDueDate = append(pp.WorkflowDueDate, names[st.ID])
-				}
-				if req.Assignee {
-					pp.WorkflowAssignee = append(pp.WorkflowAssignee, names[st.ID])
-				}
-				if req.Estimate {
-					pp.WorkflowEstimate = append(pp.WorkflowEstimate, names[st.ID])
-				}
-			}
-			pp.WorkflowRules = g.rules
+		wi := planWorkflows(p, typed, kept, ordered, def, site.Fields.StoryPoints)
+		for _, w := range wi.workflows {
+			pp.Workflows = append(pp.Workflows, WorkflowPlan(w.result()))
+		}
+		for _, ty := range wi.types {
+			pp.TaskTypes = append(pp.TaskTypes, ty.name)
 		}
 		rep.Projects = append(rep.Projects, pp)
 	}

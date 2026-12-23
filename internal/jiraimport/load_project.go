@@ -20,6 +20,11 @@ type projectLoad struct {
 	stateNames  map[string]string    // Jira status id -> state name
 	stateOrder  []Status             // the statuses that got a state, in position order
 	defState    uuid.UUID
+	defIndex    int        // the default state's index in stateOrder
+	kept        []Workflow // the Jira workflows in use
+	wfs         workflowImport
+	workflowIDs []uuid.UUID          // index in wfs.workflows -> workflow
+	typeIDs     []uuid.UUID          // index in wfs.types -> task type
 	labels      map[string]uuid.UUID // label name -> label
 	labelColors map[string]string    // label name -> colour
 	workTypes   []string             // work type labels, in first-seen order
@@ -81,7 +86,8 @@ func (pl *projectLoad) write(ctx context.Context) error {
 	}{
 		{"project", pl.writeProject},
 		{"states", pl.writeStates},
-		{"workflow", pl.writeWorkflow},
+		{"workflows", pl.writeWorkflows},
+		{"task types", pl.writeTaskTypes},
 		{"labels", pl.writeLabels},
 		{"templates", pl.writeTemplates},
 		{"views", pl.writeViews},
@@ -126,7 +132,8 @@ func (pl *projectLoad) writeStates(ctx context.Context, tx pgx.Tx) error {
 	for _, is := range pl.issues {
 		used[is.StatusID] = true
 	}
-	ordered := orderStatuses(pl.project.Statuses, pl.project.Boards, withWorkflowStatuses(used, pl.project.Workflows))
+	pl.kept = keptWorkflows(pl.project.Workflows, pl.issues)
+	ordered := orderStatuses(pl.project.Statuses, pl.project.Boards, withWorkflowStatuses(used, pl.kept))
 	if len(ordered) == 0 {
 		ordered = []Status{{ID: "", Name: "To Do", Category: "new"}}
 	}
@@ -134,6 +141,7 @@ func (pl *projectLoad) writeStates(ctx context.Context, tx pgx.Tx) error {
 	pl.stateNames = names
 	pl.stateOrder = ordered
 	def := defaultStateIndex(ordered)
+	pl.defIndex = def
 
 	rows := make([][]any, 0, len(ordered))
 	for i, s := range ordered {
@@ -366,12 +374,12 @@ func (pl *projectLoad) writeTasks(ctx context.Context, tx pgx.Tx) error {
 		rows = append(rows, []any{
 			id, pl.projectID, int32(is.Number), title, desc, state, priorityFor(is.PriorityName),
 			pl.user(is.ReporterID, is.CreatorID), created, orNow(is.Updated, created),
-			timePtr(is.StartDate), timePtr(is.DueDate), estimateFor(is.StoryPoints),
+			timePtr(is.StartDate), timePtr(is.DueDate), estimateFor(is.StoryPoints), pl.taskType(is),
 		})
 	}
 	pl.res.Tasks = len(rows)
 	if err := copyRows(ctx, tx, "tasks",
-		[]string{"id", "project_id", "task_number", "title", "description", "state_id", "priority", "created_by", "created_at", "updated_at", "start_date", "due_date", "estimate"},
+		[]string{"id", "project_id", "task_number", "title", "description", "state_id", "priority", "created_by", "created_at", "updated_at", "start_date", "due_date", "estimate", "task_type_id"},
 		rows); err != nil {
 		return err
 	}

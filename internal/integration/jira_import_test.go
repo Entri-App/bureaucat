@@ -104,15 +104,19 @@ func TestJiraImport(t *testing.T) {
 			Versions: []jiraimport.Version{{ID: "500", Name: "v1.0", Released: true}},
 			// A work workflow and a bug workflow that share To Do.
 			Workflows: []jiraimport.Workflow{
-				{Name: "Work", StatusIDs: []string{"10", "11", "12"}, Transitions: []jiraimport.Transition{
+				{Name: "Work", IssueTypes: []string{"Epic", "Story", "Task"}, StatusIDs: []string{"10", "11", "12"}, Transitions: []jiraimport.Transition{
 					{Name: "Create", Initial: true, ToID: "10"},
 					{Name: "Start", ToID: "11", Rules: []string{"fieldRequired duedate"}},
 					{Name: "Finish", FromIDs: []string{"11"}, ToID: "12", Rules: []string{"fieldRequired assignee,customfield_10026"}},
 				}},
-				{Name: "Bugs", StatusIDs: []string{"10", "13"}, Transitions: []jiraimport.Transition{
+				{Name: "Bugs", IssueTypes: []string{"Bug", "QA_Bugs"}, StatusIDs: []string{"10", "13"}, Transitions: []jiraimport.Transition{
 					{Name: "Create", Initial: true, ToID: "10"},
 					{Name: "Won't Fix", ToID: "13"},
 				}},
+			},
+			IssueTypes: []jiraimport.IssueType{
+				{ID: "1", Name: "Story"}, {ID: "2", Name: "Task"}, {ID: "3", Name: "Bug"}, {ID: "4", Name: "Epic", Level: 1},
+				{ID: "5", Name: "Sub-task", Subtask: true, Level: -1}, {ID: "6", Name: "QA_Bugs", Subtask: true, Level: -1},
 			},
 		},
 		ops: {
@@ -162,6 +166,7 @@ func TestJiraImport(t *testing.T) {
 			{ID: "1005", Key: key(eng, 5), Number: 5, Summary: "Dropped", TypeName: "Bug", StatusID: "13", ParentKey: key(ops, 1), Created: day(4)},
 			{ID: "1006", Key: key(eng, 6), Number: 6, Summary: "Write tests", TypeName: "Sub-task", TypeIsSubtask: true, TypeLevel: -1, StatusID: "10", ParentKey: key(eng, 2), Created: day(3)},
 			{ID: "1007", Key: key(eng, 7), Number: 7, Summary: "Login fails", TypeName: "QA_Bugs", TypeIsSubtask: true, TypeLevel: -1, StatusID: "10", ParentKey: key(eng, 2), Created: day(3)},
+			{ID: "1008", Key: key(eng, 8), Number: 8, Summary: "Crash on start", TypeName: "Bug", StatusID: "10", Created: day(5)},
 		},
 		ops: {{ID: "2001", Key: key(ops, 1), Number: 1, Summary: "Ops thing", TypeName: "Task", StatusID: "20", Created: day(1)}},
 	}
@@ -380,8 +385,13 @@ func TestJiraImport(t *testing.T) {
 		} `json:"tasks"`
 	}
 	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/tasks?view=%s", eng, views[0].Slug), nil, http.StatusOK, &viewTasks)
-	if len(viewTasks.Tasks) != 1 || viewTasks.Tasks[0].TaskNumber != 5 {
-		t.Fatalf("view tasks = %+v, want only the bug (task 5)", viewTasks.Tasks)
+	var viewNums []int
+	for _, vt := range viewTasks.Tasks {
+		viewNums = append(viewNums, vt.TaskNumber)
+	}
+	slices.Sort(viewNums)
+	if !slices.Equal(viewNums, []int{5, 8}) {
+		t.Fatalf("view tasks = %v, want only the bugs (tasks 5 and 8)", viewNums)
 	}
 	for num, wantLabel := range map[int]string{6: "", 7: "QA_Bugs"} {
 		var sub struct {
@@ -451,8 +461,9 @@ func TestJiraImport(t *testing.T) {
 		t.Fatalf("hidden-email user should be deactivated: %v %v", deactivated, err)
 	}
 
-	// The two Jira workflows become one enforced workflow: Start reaches In Progress from
-	// To Do and Done, Finish leads on to Done, and Won't Fix comes from To Do.
+	// Each Jira workflow becomes a workflow of its own. Work, whose types own the most
+	// issues, is the default: Start reaches In Progress from To Do and Done and Finish
+	// leads on to Done. In Bugs, Won't Fix comes from To Do.
 	var states []struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -462,58 +473,163 @@ func TestJiraImport(t *testing.T) {
 	for _, s := range states {
 		stateID[s.Name], stateName[s.ID] = s.ID, s.Name
 	}
-	var wf struct {
-		Configured bool `json:"configured"`
-		Enabled    bool `json:"enabled"`
-		States     []struct {
-			StateID          string `json:"state_id"`
-			IsEntry          bool   `json:"is_entry"`
-			RequiresDueDate  bool   `json:"requires_due_date"`
-			RequiresAssignee bool   `json:"requires_assignee"`
-			RequiresEstimate bool   `json:"requires_estimate"`
-		} `json:"states"`
+	var wfs []struct {
+		ID          string   `json:"id"`
+		Name        string   `json:"name"`
+		IsDefault   bool     `json:"is_default"`
+		Enabled     bool     `json:"enabled"`
+		TaskTypeIDs []string `json:"task_type_ids"`
+	}
+	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/workflows", eng), nil, http.StatusOK, &wfs)
+	var taskTypes []struct {
+		ID         string  `json:"id"`
+		Name       string  `json:"name"`
+		Color      string  `json:"color"`
+		WorkflowID *string `json:"workflow_id"`
+		TaskCount  int     `json:"task_count"`
+	}
+	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/task-types", eng), nil, http.StatusOK, &taskTypes)
+	wfName, typeName := map[string]string{}, map[string]string{}
+	for _, w := range wfs {
+		wfName[w.ID] = w.Name
+	}
+	// One type per main work type an issue has; subtask types get none. Each type
+	// follows the workflow that claims it.
+	var typeList []string
+	for _, ty := range taskTypes {
+		typeName[ty.ID] = ty.Name
+		wf := ""
+		if ty.WorkflowID != nil {
+			wf = wfName[*ty.WorkflowID]
+		}
+		typeList = append(typeList, fmt.Sprintf("%s=%s/%d", ty.Name, wf, ty.TaskCount))
+	}
+	if got := strings.Join(typeList, ","); got != "Story=Work/3,Bug=Bugs/2,Epic=Work/1" {
+		t.Fatalf("task types = %s (name=workflow/tasks)", got)
+	}
+	if len(taskTypes) != 3 || taskTypes[1].Color != "#EF4444" {
+		t.Fatalf("task types = %+v", taskTypes)
+	}
+	// Subtasks take their parent's type, whatever their own Jira type.
+	for num, want := range map[int]string{1: "Epic", 2: "Story", 5: "Bug", 6: "Story", 7: "Story", 8: "Bug"} {
+		var task struct {
+			TaskType *struct {
+				Name string `json:"name"`
+			} `json:"task_type"`
+		}
+		admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/tasks/%d", eng, num), nil, http.StatusOK, &task)
+		if task.TaskType == nil || task.TaskType.Name != want {
+			t.Fatalf("task %d type = %+v, want %s", num, task.TaskType, want)
+		}
+	}
+
+	type wfState struct {
+		StateID          string `json:"state_id"`
+		IsEntry          bool   `json:"is_entry"`
+		RequiresDueDate  bool   `json:"requires_due_date"`
+		RequiresAssignee bool   `json:"requires_assignee"`
+		RequiresEstimate bool   `json:"requires_estimate"`
+	}
+	type wfDetail struct {
+		Name        string    `json:"name"`
+		IsDefault   bool      `json:"is_default"`
+		Enabled     bool      `json:"enabled"`
+		Configured  bool      `json:"configured"`
+		States      []wfState `json:"states"`
 		Transitions []struct {
 			From string `json:"from_state_id"`
 			To   string `json:"to_state_id"`
 		} `json:"transitions"`
 	}
-	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/workflow", eng), nil, http.StatusOK, &wf)
-	var moves, entries []string
-	for _, tr := range wf.Transitions {
-		moves = append(moves, stateName[tr.From]+">"+stateName[tr.To])
+	// describe renders a workflow as "default enabled | states | entries | moves | requirements".
+	describe := func(d wfDetail) string {
+		var ss, entries, moves, reqs []string
+		for _, st := range d.States {
+			name := stateName[st.StateID]
+			ss = append(ss, name)
+			if st.IsEntry {
+				entries = append(entries, name)
+			}
+			if st.RequiresDueDate {
+				reqs = append(reqs, name+" due date")
+			}
+			if st.RequiresAssignee {
+				reqs = append(reqs, name+" assignee")
+			}
+			if st.RequiresEstimate {
+				reqs = append(reqs, name+" estimate")
+			}
+		}
+		for _, tr := range d.Transitions {
+			moves = append(moves, stateName[tr.From]+">"+stateName[tr.To])
+		}
+		for _, l := range [][]string{ss, entries, moves, reqs} {
+			slices.Sort(l)
+		}
+		return fmt.Sprintf("%v %v | %s | %s | %s | %s", d.IsDefault, d.Enabled && d.Configured,
+			strings.Join(ss, ","), strings.Join(entries, ","), strings.Join(moves, ","), strings.Join(reqs, ","))
 	}
-	for _, s := range wf.States {
-		if s.IsEntry {
-			entries = append(entries, stateName[s.StateID])
+	want := map[string]string{
+		// Jira's due date rule on Start becomes In Progress requiring a due date; the assignee
+		// and story points rule on Finish becomes Done requiring an assignee and an estimate.
+		"Work": "true true | Done,In Progress,To Do | To Do | Done>In Progress,In Progress>Done,To Do>In Progress | " +
+			"Done assignee,Done estimate,In Progress due date",
+		"Bugs": "false true | To Do,Won't Fix | To Do | To Do>Won't Fix | ",
+	}
+	if len(wfs) != 2 {
+		t.Fatalf("workflows = %+v", wfs)
+	}
+	for _, w := range wfs {
+		var d wfDetail
+		admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/workflows/%s", eng, w.ID), nil, http.StatusOK, &d)
+		if got := describe(d); got != want[w.Name] {
+			t.Fatalf("workflow %s = %s, want %s", w.Name, got, want[w.Name])
 		}
 	}
-	slices.Sort(moves)
-	if got := strings.Join(moves, ","); !wf.Configured || !wf.Enabled || len(wf.States) != 4 || strings.Join(entries, ",") != "To Do" ||
-		got != "Done>In Progress,In Progress>Done,To Do>In Progress,To Do>Won't Fix" {
-		t.Fatalf("workflow = %+v, moves %s, entries %v", wf, got, entries)
+	if r := res.Projects[0]; len(r.Workflows) != 2 || r.TaskTypes != 3 ||
+		r.Workflows[0].Name != "Work" || !r.Workflows[0].Default || !r.Workflows[0].Enforced || r.Workflows[0].Transitions != 3 ||
+		strings.Join(r.Workflows[0].IssueTypes, ",") != "Epic,Story,Task" || len(r.Workflows[0].RulesNotKept) != 0 ||
+		strings.Join(r.Workflows[0].DueDateStates, ",") != "In Progress" ||
+		strings.Join(r.Workflows[0].AssigneeStates, ",") != "Done" || strings.Join(r.Workflows[0].EstimateStates, ",") != "Done" ||
+		r.Workflows[1].Name != "Bugs" || r.Workflows[1].Default || !r.Workflows[1].Enforced || r.Workflows[1].Transitions != 1 ||
+		strings.Join(r.Workflows[1].IssueTypes, ",") != "Bug,QA_Bugs" || len(r.Workflows[1].DueDateStates) != 0 {
+		t.Fatalf("workflow results = %+v, task types %d", r.Workflows, r.TaskTypes)
 	}
-	// Jira's due date rule on Start becomes In Progress requiring a due date; the assignee
-	// and story points rule on Finish becomes Done requiring an assignee and an estimate.
-	if r := res.Projects[0]; r.WorkflowTransitions != 4 || !r.WorkflowEnforced || len(r.WorkflowRulesNotKept) != 0 ||
-		strings.Join(r.WorkflowDueDateStates, ",") != "In Progress" ||
-		strings.Join(r.WorkflowAssigneeStates, ",") != "Done" || strings.Join(r.WorkflowEstimateStates, ",") != "Done" {
-		t.Fatalf("workflow result = %+v", r)
+
+	move := func(num int, body map[string]any, status int, msg string) {
+		t.Helper()
+		expectError(t, admin, http.MethodPatch, fmt.Sprintf("/projects/%s/tasks/%d", eng, num), body, status, msg)
 	}
-	for _, s := range wf.States {
-		name := stateName[s.StateID]
-		if s.RequiresDueDate != (name == "In Progress") || s.RequiresAssignee != (name == "Done") || s.RequiresEstimate != (name == "Done") {
-			t.Fatalf("state %s requires due date %v, assignee %v, estimate %v", name, s.RequiresDueDate, s.RequiresAssignee, s.RequiresEstimate)
-		}
-	}
-	admin.must(t, http.MethodPatch, fmt.Sprintf("/projects/%s/tasks/2", eng), map[string]any{"state_id": stateID["Done"]}, http.StatusUnprocessableEntity, nil)
-	admin.must(t, http.MethodPatch, fmt.Sprintf("/projects/%s/tasks/6", eng), map[string]any{"state_id": stateID["In Progress"]}, http.StatusUnprocessableEntity, nil)
-	admin.must(t, http.MethodPatch, fmt.Sprintf("/projects/%s/tasks/6", eng),
-		map[string]any{"state_id": stateID["In Progress"], "due_date": day(20)}, http.StatusOK, nil)
+	// A story follows Work: it cannot jump from To Do to Done, nor go to Won't Fix,
+	// which the merged import allowed.
+	move(2, map[string]any{"state_id": stateID["Done"]}, http.StatusUnprocessableEntity, `the \"Work\" workflow does not allow moving from \"To Do\" to \"Done\"`)
+	move(2, map[string]any{"state_id": stateID["Won't Fix"]}, http.StatusUnprocessableEntity, `the \"Work\" workflow does not allow moving from \"To Do\" to \"Won't Fix\"`)
+	// Work's requirements: the epic has an estimate but no assignee for Done; the
+	// subtask (a story by its parent) needs a due date for In Progress.
+	move(1, map[string]any{"state_id": stateID["Done"]}, http.StatusUnprocessableEntity, `add an assignee before moving the task to \"Done\"`)
+	move(6, map[string]any{"state_id": stateID["In Progress"]}, http.StatusUnprocessableEntity, `add a due date before moving the task to \"In Progress\"`)
+	move(6, map[string]any{"state_id": stateID["In Progress"], "due_date": day(20)}, http.StatusOK, "")
 	// Clearing the due date of a task already in the state is allowed, as in Jira.
-	admin.must(t, http.MethodPatch, fmt.Sprintf("/projects/%s/tasks/6", eng), map[string]any{"due_date": nil}, http.StatusOK, nil)
-	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/workflow", ops), nil, http.StatusOK, &wf)
-	if wf.Configured {
-		t.Fatalf("a project without Jira workflows should get none: %+v", wf)
+	move(6, map[string]any{"due_date": nil}, http.StatusOK, "")
+	// A bug follows Bugs: To Do to Won't Fix needs nothing, and In Progress is not its.
+	move(8, map[string]any{"state_id": stateID["In Progress"]}, http.StatusUnprocessableEntity, `the \"Bugs\" workflow does not allow moving from \"To Do\" to \"In Progress\"`)
+	move(8, map[string]any{"state_id": stateID["Won't Fix"]}, http.StatusOK, "")
+
+	// A project without Jira workflows gets none, so nothing is enforced.
+	var opsWorkflows []struct {
+		ID string `json:"id"`
+	}
+	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/workflows", ops), nil, http.StatusOK, &opsWorkflows)
+	if len(opsWorkflows) != 0 {
+		t.Fatalf("a project without Jira workflows should get none: %+v", opsWorkflows)
+	}
+	var opsTypes []struct {
+		Name       string  `json:"name"`
+		WorkflowID *string `json:"workflow_id"`
+	}
+	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/task-types", ops), nil, http.StatusOK, &opsTypes)
+	if len(opsTypes) != 1 || opsTypes[0].Name != "Task" || opsTypes[0].WorkflowID != nil {
+		t.Fatalf("ops task types = %+v", opsTypes)
 	}
 
 	// Rerunning skips the projects that are already in.

@@ -510,13 +510,20 @@ func TestPlanFromSnapshot(t *testing.T) {
 	if strings.Join(got, ",") != "To Do=unstarted,In Progress=started,Done=completed,Won't Fix=cancelled" {
 		t.Fatalf("states = %v", got)
 	}
-	// Start reaches In Progress from To Do and Done, Finish leads on to Done, and the
-	// bug workflow's global Won't Fix comes from To Do.
-	// Start's required due date is kept as In Progress requiring one.
-	if strings.Join(p.Workflows, ",") != "Main,Bugs" || p.WorkflowMoves != 4 || !p.WorkflowEnforced ||
-		len(p.WorkflowRules) != 0 || strings.Join(p.WorkflowDueDate, ",") != "In Progress" {
-		t.Fatalf("plan workflow = %v, %d moves, enforced %v, rules %v, due date %v",
-			p.Workflows, p.WorkflowMoves, p.WorkflowEnforced, p.WorkflowRules, p.WorkflowDueDate)
+	// Each Jira workflow stays apart. In Main, Start reaches In Progress from To Do and
+	// Done and Finish leads on to Done; Start's required due date is kept as In Progress
+	// requiring one. In Bugs, the global Won't Fix comes from To Do. Main's types own the
+	// most issues, so it is the default.
+	if len(p.Workflows) != 2 {
+		t.Fatalf("plan workflows = %+v", p.Workflows)
+	}
+	if w := p.Workflows[0]; w.Name != "Main" || strings.Join(w.IssueTypes, ",") != "Story,Task" || !w.Default || w.Transitions != 3 ||
+		!w.Enforced || len(w.RulesNotKept) != 0 || strings.Join(w.DueDateStates, ",") != "In Progress" {
+		t.Fatalf("main workflow = %+v", w)
+	}
+	if w := p.Workflows[1]; w.Name != "Bugs" || strings.Join(w.IssueTypes, ",") != "Bug" || w.Default || w.Transitions != 1 ||
+		!w.Enforced || len(w.DueDateStates) != 0 {
+		t.Fatalf("bug workflow = %+v", w)
 	}
 	if rep.Users.Referenced != 3 || rep.Users.HiddenEmail != 2 { // u9 is in a custom field
 		t.Fatalf("users = %+v", rep.Users)

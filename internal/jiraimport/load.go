@@ -76,20 +76,33 @@ type ProjectResult struct {
 	Attachments        int    `json:"attachments"`
 	MissingAttachments int    `json:"missing_attachments"`
 	HistoryRows        int    `json:"history_rows"`
-	// WorkflowTransitions counts the moves the imported workflow allows; WorkflowEnforced
-	// says whether it was switched on. WorkflowRulesNotKept lists Jira rules left behind.
-	WorkflowTransitions  int      `json:"workflow_transitions"`
-	WorkflowEnforced     bool     `json:"workflow_enforced"`
-	WorkflowRulesNotKept []string `json:"workflow_rules_not_kept,omitempty"`
-	// WorkflowDueDateStates are the states that, as in Jira, need a due date to enter.
-	WorkflowDueDateStates []string `json:"workflow_due_date_states,omitempty"`
-	// WorkflowAssigneeStates and WorkflowEstimateStates need an assignee and an estimate (story points).
-	WorkflowAssigneeStates []string `json:"workflow_assignee_states,omitempty"`
-	WorkflowEstimateStates []string `json:"workflow_estimate_states,omitempty"`
+	// Workflows are the workflows made from the project's Jira workflows, one each;
+	// TaskTypes counts the task types made from its work types.
+	Workflows []WorkflowResult `json:"workflows,omitempty"`
+	TaskTypes int              `json:"task_types"`
 	// Views are the shared views made from boards that narrow the project;
 	// BoardsNotKept are the boards no view could be made from, with the reason.
 	Views         []string `json:"views,omitempty"`
 	BoardsNotKept []string `json:"boards_not_kept,omitempty"`
+}
+
+// WorkflowResult describes a workflow made from a Jira workflow.
+type WorkflowResult struct {
+	Name string `json:"name"`
+	// IssueTypes are the Jira issue types that use the workflow.
+	IssueTypes []string `json:"issue_types,omitempty"`
+	// Transitions counts the moves it allows; Enforced says whether it was switched on.
+	Transitions int  `json:"transitions"`
+	Enforced    bool `json:"enforced"`
+	// RulesNotKept lists Jira rules left behind.
+	RulesNotKept []string `json:"rules_not_kept,omitempty"`
+	// DueDateStates, AssigneeStates and EstimateStates are the states that, as in Jira,
+	// need a due date, an assignee or an estimate (story points) to enter.
+	DueDateStates  []string `json:"due_date_states,omitempty"`
+	AssigneeStates []string `json:"assignee_states,omitempty"`
+	EstimateStates []string `json:"estimate_states,omitempty"`
+	// Default marks the project's default workflow, which tasks of other types follow.
+	Default bool `json:"default,omitempty"`
 }
 
 type loader struct {
