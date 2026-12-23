@@ -182,6 +182,7 @@ const iconMap: Record<ActivityType, typeof Plus> = {
   auto_close_blocked: CircleAlert,
   link_added: LinkIcon,
   link_removed: Unlink,
+  task_type_changed: Tag,
 };
 
 // Contribution graph logic

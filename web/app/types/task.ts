@@ -1,5 +1,32 @@
 import type { TaskSearchMatch } from "./search";
 
+export interface TaskTypeInfo {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export interface TaskType extends TaskTypeInfo {
+  position: number;
+  workflow_id: string | null;
+  task_count: number;
+}
+
+export interface CreateTaskTypeRequest {
+  name: string;
+  color?: string;
+  position?: number;
+  workflow_id?: string | null;
+}
+
+// workflow_id: a string points the type at that workflow, null back to the project default.
+export interface UpdateTaskTypeRequest {
+  name?: string;
+  color?: string;
+  position?: number;
+  workflow_id?: string | null;
+}
+
 export interface Task {
   id: string;
   project_key: string;
@@ -11,6 +38,7 @@ export interface Task {
   state_name: string;
   state_type: string;
   state_color: string;
+  task_type: TaskTypeInfo | null;
   priority: number;
   estimate?: number | null;
   start_date?: string;
@@ -166,6 +194,7 @@ export interface CreateTaskRequest {
   // parent task number. One level of nesting only.
   parent_task_number?: number;
   template_id?: string;
+  task_type_id?: string;
   fields?: Record<string, string | number | string[]>;
 }
 
@@ -178,6 +207,8 @@ export interface UpdateTaskRequest {
   estimate?: number | null;
   start_date?: string | null;
   due_date?: string | null;
+  // Use `null` to clear; omit to leave unchanged.
+  task_type_id?: string | null;
 }
 
 /** @deprecated — retained so legacy URL migration can parse old bookmarks. */
