@@ -17,6 +17,7 @@ var webhookTypes = map[ActivityType]bool{
 	AssigneeRemoved: true,
 	LabelAdded:      true,
 	LabelRemoved:    true,
+	TaskTypeChanged: true,
 	CommentCreated:  true,
 	CommentUpdated:  true,
 	CommentDeleted:  true,
