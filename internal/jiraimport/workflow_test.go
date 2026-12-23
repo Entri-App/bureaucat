@@ -90,6 +90,9 @@ func TestPlanWorkflowsKeepsTypesWithTheirWorkflow(t *testing.T) {
 		{Key: "P-5", TypeName: "QA_Bugs", TypeIsSubtask: true, StatusID: "todo", ParentKey: "P-1"},
 		{Key: "P-6", TypeName: "QA_Bugs", TypeIsSubtask: true, StatusID: "todo"}, // parent not in the project
 		{Key: "P-7", TypeName: "Epic", StatusID: "todo"},                         // a type no workflow claims
+		{Key: "P-8", TypeName: "Story", StatusID: "todo"},
+		{Key: "P-9", TypeName: "Story", StatusID: "todo"},
+		{Key: "P-10", TypeName: "Story", StatusID: "todo"},
 	}
 	kept := keptWorkflows(p.Workflows, issues)
 	if len(kept) != 2 {
@@ -107,8 +110,9 @@ func TestPlanWorkflowsKeepsTypesWithTheirWorkflow(t *testing.T) {
 		}
 		types = append(types, ty.name+"="+wf)
 	}
-	// Types follow the project's type order; the epic, which no workflow claims, follows the default.
-	if got := strings.Join(types, ","); got != "Bug=flow (2),Story=Flow,Epic=" {
+	// Types follow the project's type order; the epic, which no workflow claims, follows
+	// the default. The claimed subtask type QA_Bugs gets a type; Sub-task, unclaimed, none.
+	if got := strings.Join(types, ","); got != "Bug=flow (2),Story=Flow,QA_Bugs=flow (2),Epic=" {
 		t.Fatalf("types = %s", got)
 	}
 	typeOf := func(key string) string {
@@ -117,8 +121,9 @@ func TestPlanWorkflowsKeepsTypesWithTheirWorkflow(t *testing.T) {
 		}
 		return ""
 	}
-	// Subtasks take their parent's type; a subtask with no parent here gets none.
-	for key, want := range map[string]string{"P-1": "Story", "P-2": "Story", "P-3": "Bug", "P-4": "Bug", "P-5": "Story", "P-6": "", "P-7": "Epic"} {
+	// A subtask of a claimed type keeps it, wherever its parent is; one of an unclaimed
+	// type takes its parent's.
+	for key, want := range map[string]string{"P-1": "Story", "P-2": "Story", "P-3": "Bug", "P-4": "Bug", "P-5": "QA_Bugs", "P-6": "QA_Bugs", "P-7": "Epic"} {
 		if got := typeOf(key); got != want {
 			t.Errorf("%s type = %q, want %q", key, got, want)
 		}
@@ -128,7 +133,7 @@ func TestPlanWorkflowsKeepsTypesWithTheirWorkflow(t *testing.T) {
 	if !flow.isDefault || bugs.isDefault {
 		t.Fatalf("default: Flow %v, bugs %v", flow.isDefault, bugs.isDefault)
 	}
-	// Flow's tasks (P-1, P-2, P-5, and P-6 and P-7 by default) are all in its states.
+	// Flow's tasks (its stories, and the epic by default) are all in its states.
 	if !flow.enabled || strings.Join(statusIDs(flow.states), ",") != "todo,doing,done" || strings.Join(keys(flow.entry), ",") != "todo" {
 		t.Fatalf("Flow = enabled %v, states %v, entries %v", flow.enabled, statusIDs(flow.states), keys(flow.entry))
 	}
@@ -144,6 +149,44 @@ func TestPlanWorkflowsKeepsTypesWithTheirWorkflow(t *testing.T) {
 	}
 	if r := bugs.result(); r.Name != "flow (2)" || r.Default || r.Transitions != 2 {
 		t.Fatalf("bug result = %+v", r)
+	}
+}
+
+func TestSubtasksFollowTheirOwnTypesWorkflow(t *testing.T) {
+	p := &Project{
+		Workflows: []Workflow{
+			{Name: "Work", IssueTypes: []string{"Story"}, StatusIDs: []string{"todo", "doing"}, Transitions: []Transition{{Name: "Go", ToID: "doing"}}},
+			{Name: "Bugs", IssueTypes: []string{"QA_Bugs", "Sub-task"}, StatusIDs: []string{"todo", "retest"}, Transitions: []Transition{{Name: "Retest", ToID: "retest"}}},
+		},
+		IssueTypes: []IssueType{{Name: "Story"}, {Name: "QA_Bugs", Subtask: true}, {Name: "Sub-task", Subtask: true}, {Name: "Design", Subtask: true}},
+	}
+	issues := []*Issue{
+		{Key: "P-1", TypeName: "Story", StatusID: "doing"},
+		// Claimed subtask types keep their own type, and with it their own workflow.
+		{Key: "P-2", TypeName: "QA_Bugs", TypeIsSubtask: true, StatusID: "retest", ParentKey: "P-1"},
+		{Key: "P-3", TypeName: "qa_bugs", TypeIsSubtask: true, StatusID: "todo", ParentKey: "P-1"},
+		{Key: "P-4", TypeName: "Sub-task", TypeIsSubtask: true, StatusID: "retest", ParentKey: "P-1"},
+		// No workflow claims Design: the subtask takes its parent's type.
+		{Key: "P-5", TypeName: "Design", TypeIsSubtask: true, StatusID: "todo", ParentKey: "P-1"},
+	}
+	states := []Status{{ID: "todo", Name: "To Do", Category: "new"}, {ID: "doing", Name: "Doing", Category: "indeterminate"}, {ID: "retest", Name: "Retest", Category: "indeterminate"}}
+	wi := planWorkflows(p, issues, keptWorkflows(p.Workflows, issues), states, 0, nil)
+
+	var types []string
+	for _, ty := range wi.types {
+		types = append(types, ty.name+"="+wi.workflows[ty.workflow].name)
+	}
+	if got := strings.Join(types, ","); got != "Story=Work,QA_Bugs=Bugs,Sub-task=Bugs" {
+		t.Fatalf("types = %s", got)
+	}
+	for key, want := range map[string]string{"P-1": "Story", "P-2": "QA_Bugs", "P-3": "QA_Bugs", "P-4": "Sub-task", "P-5": "Story"} {
+		if i, ok := wi.issueType[key]; !ok || wi.types[i].name != want {
+			t.Errorf("%s type = %v, want %s", key, wi.types, want)
+		}
+	}
+	// Retest is only in Bugs: with the subtasks there, both workflows can be enforced.
+	if work, bugs := wi.workflows[0], wi.workflows[1]; !work.enabled || !bugs.enabled {
+		t.Fatalf("work enabled %v, bugs enabled %v", work.enabled, bugs.enabled)
 	}
 }
 

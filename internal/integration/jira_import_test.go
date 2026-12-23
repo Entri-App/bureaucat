@@ -461,9 +461,9 @@ func TestJiraImport(t *testing.T) {
 		t.Fatalf("hidden-email user should be deactivated: %v %v", deactivated, err)
 	}
 
-	// Each Jira workflow becomes a workflow of its own. Work, whose types own the most
-	// issues, is the default: Start reaches In Progress from To Do and Done and Finish
-	// leads on to Done. In Bugs, Won't Fix comes from To Do.
+	// Each Jira workflow becomes a workflow of its own. Work and Bugs each own three
+	// issues, so Work, the first, is the default: Start reaches In Progress from To Do
+	// and Done and Finish leads on to Done. In Bugs, Won't Fix comes from To Do.
 	var states []struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -493,8 +493,8 @@ func TestJiraImport(t *testing.T) {
 	for _, w := range wfs {
 		wfName[w.ID] = w.Name
 	}
-	// One type per main work type an issue has; subtask types get none. Each type
-	// follows the workflow that claims it.
+	// One type per main work type an issue has, and per subtask type a workflow claims.
+	// Each type follows the workflow that claims it.
 	var typeList []string
 	for _, ty := range taskTypes {
 		typeName[ty.ID] = ty.Name
@@ -504,14 +504,15 @@ func TestJiraImport(t *testing.T) {
 		}
 		typeList = append(typeList, fmt.Sprintf("%s=%s/%d", ty.Name, wf, ty.TaskCount))
 	}
-	if got := strings.Join(typeList, ","); got != "Story=Work/3,Bug=Bugs/2,Epic=Work/1" {
+	if got := strings.Join(typeList, ","); got != "Story=Work/2,Bug=Bugs/2,Epic=Work/1,QA_Bugs=Bugs/1" {
 		t.Fatalf("task types = %s (name=workflow/tasks)", got)
 	}
-	if len(taskTypes) != 3 || taskTypes[1].Color != "#EF4444" {
+	if len(taskTypes) != 4 || taskTypes[1].Color != "#EF4444" {
 		t.Fatalf("task types = %+v", taskTypes)
 	}
-	// Subtasks take their parent's type, whatever their own Jira type.
-	for num, want := range map[int]string{1: "Epic", 2: "Story", 5: "Bug", 6: "Story", 7: "Story", 8: "Bug"} {
+	// As in Jira, a subtask follows its own type's workflow: QA_Bugs is a type of its
+	// own. A plain sub-task, whose type no workflow claims, takes its parent's type.
+	for num, want := range map[int]string{1: "Epic", 2: "Story", 5: "Bug", 6: "Story", 7: "QA_Bugs", 8: "Bug"} {
 		var task struct {
 			TaskType *struct {
 				Name string `json:"name"`
@@ -586,7 +587,7 @@ func TestJiraImport(t *testing.T) {
 			t.Fatalf("workflow %s = %s, want %s", w.Name, got, want[w.Name])
 		}
 	}
-	if r := res.Projects[0]; len(r.Workflows) != 2 || r.TaskTypes != 3 ||
+	if r := res.Projects[0]; len(r.Workflows) != 2 || r.TaskTypes != 4 ||
 		r.Workflows[0].Name != "Work" || !r.Workflows[0].Default || !r.Workflows[0].Enforced || r.Workflows[0].Transitions != 3 ||
 		strings.Join(r.Workflows[0].IssueTypes, ",") != "Epic,Story,Task" || len(r.Workflows[0].RulesNotKept) != 0 ||
 		strings.Join(r.Workflows[0].DueDateStates, ",") != "In Progress" ||
@@ -614,6 +615,8 @@ func TestJiraImport(t *testing.T) {
 	// A bug follows Bugs: To Do to Won't Fix needs nothing, and In Progress is not its.
 	move(8, map[string]any{"state_id": stateID["In Progress"]}, http.StatusUnprocessableEntity, `the \"Bugs\" workflow does not allow moving from \"To Do\" to \"In Progress\"`)
 	move(8, map[string]any{"state_id": stateID["Won't Fix"]}, http.StatusOK, "")
+	// The QA bug subtask follows Bugs too, though its parent is a story.
+	move(7, map[string]any{"state_id": stateID["Won't Fix"]}, http.StatusOK, "")
 
 	// A project without Jira workflows gets none, so nothing is enforced.
 	var opsWorkflows []struct {

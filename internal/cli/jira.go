@@ -138,6 +138,9 @@ func printPlan(rep *jiraimport.PlanReport) {
 			}
 			fmt.Printf("    %-32s -> %-32s %-10s %6d issues%s\n", s.JiraStatus, s.State, s.Type, s.Issues, def)
 		}
+		for _, w := range p.Warnings {
+			fmt.Printf("  warning: %s\n", w)
+		}
 		if len(p.TaskTypes) > 0 {
 			fmt.Printf("  task types: %s\n", strings.Join(p.TaskTypes, ", "))
 		}

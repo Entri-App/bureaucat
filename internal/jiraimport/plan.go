@@ -1,6 +1,7 @@
 package jiraimport
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -39,6 +40,7 @@ type ProjectPlan struct {
 	States             []StatePlan    `json:"states"`
 	Workflows          []WorkflowPlan `json:"workflows,omitempty"` // one per Jira workflow in use
 	TaskTypes          []string       `json:"task_types,omitempty"`
+	Warnings           []string       `json:"warnings,omitempty"`
 	Cycles             int            `json:"cycles"`
 	Modules            int            `json:"modules"`
 	Labels             int            `json:"labels"`
@@ -49,6 +51,10 @@ type ProjectPlan struct {
 	BlockLinks         int            `json:"block_links"`
 	OtherLinks         int            `json:"other_links"`
 }
+
+// noIssueTypeUsage warns that a snapshot predates issue type usage: every type then
+// follows the project's default workflow.
+const noIssueTypeUsage = "snapshot has no issue type usage; re-run fetch for per-type workflows"
 
 // WorkflowPlan describes a workflow made from a Jira workflow; see WorkflowResult.
 type WorkflowPlan WorkflowResult
@@ -200,6 +206,9 @@ func Plan(dir string, projects []string) (*PlanReport, error) {
 			})
 		}
 		wi := planWorkflows(p, typed, kept, ordered, def, site.Fields.StoryPoints)
+		if len(p.Workflows) > 0 && !slices.ContainsFunc(p.Workflows, func(wf Workflow) bool { return len(wf.IssueTypes) > 0 }) {
+			pp.Warnings = append(pp.Warnings, noIssueTypeUsage)
+		}
 		for _, w := range wi.workflows {
 			pp.Workflows = append(pp.Workflows, WorkflowPlan(w.result()))
 		}

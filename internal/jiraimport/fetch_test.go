@@ -525,7 +525,41 @@ func TestPlanFromSnapshot(t *testing.T) {
 		!w.Enforced || len(w.DueDateStates) != 0 {
 		t.Fatalf("bug workflow = %+v", w)
 	}
+	if len(p.Warnings) != 0 {
+		t.Fatalf("warnings = %v", p.Warnings)
+	}
 	if rep.Users.Referenced != 3 || rep.Users.HiddenEmail != 2 { // u9 is in a custom field
 		t.Fatalf("users = %+v", rep.Users)
+	}
+}
+
+func TestPlanWarnsAboutASnapshotWithoutIssueTypeUsage(t *testing.T) {
+	f := newFakeJira(t)
+	dir := t.TempDir()
+	if _, err := Fetch(context.Background(), testClient(t, f), FetchOptions{OutDir: dir, Projects: []string{"ENG"}}); err != nil {
+		t.Fatal(err)
+	}
+	// A snapshot fetched before issue type usage was recorded.
+	p, err := readProject(dir, "ENG")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range p.Workflows {
+		p.Workflows[i].IssueTypes = nil
+	}
+	if err := writeJSON(filepath.Join(dir, projectsDir, "ENG", projectFileName), p); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Plan(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp := rep.Projects[0]
+	if strings.Join(pp.Warnings, "|") != "snapshot has no issue type usage; re-run fetch for per-type workflows" {
+		t.Fatalf("warnings = %v", pp.Warnings)
+	}
+	// It still imports: the first workflow is the default.
+	if len(pp.Workflows) != 2 || !pp.Workflows[0].Default {
+		t.Fatalf("workflows = %+v", pp.Workflows)
 	}
 }

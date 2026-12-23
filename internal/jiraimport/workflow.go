@@ -304,17 +304,21 @@ type importedWorkflow struct {
 	names     map[string]string // status id -> state name
 }
 
-// importTypes makes a task type for each work type of a main issue, in the order of
-// the project's types, and gives each issue its type. A subtask takes its parent's
-// type: Bureaucat keeps subtasks as tasks under their parent.
+// typeName is the task type name for a Jira work type: its label name, or for the
+// plain sub-task type, which gets no label, its own name.
+func typeName(jiraName string) string {
+	if name := workTypeLabel(jiraName); name != "" {
+		return name
+	}
+	return truncateRunes(strings.TrimSpace(jiraName), maxLabelLen)
+}
+
+// importTypes makes a task type for each work type of a main issue, and for each
+// subtask work type a workflow claims, in the order of the project's types, and gives
+// each issue its type. As in Jira, a subtask follows the workflow of its own type; a
+// subtask whose type no workflow claims takes its parent's type.
 func importTypes(p *Project, issues []*Issue, wfs []Workflow) ([]importedType, map[string]int) {
 	isSubtask := func(is *Issue) bool { return is.TypeIsSubtask || workTypeLabel(is.TypeName) == "" }
-	used := map[string]bool{}
-	for _, is := range issues {
-		if !isSubtask(is) {
-			used[typeKey(workTypeLabel(is.TypeName))] = true
-		}
-	}
 	claim := map[string]int{}
 	for i, wf := range wfs {
 		for _, t := range wf.IssueTypes {
@@ -323,10 +327,24 @@ func importTypes(p *Project, issues []*Issue, wfs []Workflow) ([]importedType, m
 			}
 		}
 	}
+	// ownType reports whether an issue gets a type of its own work type.
+	ownType := func(is *Issue) bool {
+		if !isSubtask(is) {
+			return true
+		}
+		_, claimed := claim[typeKey(is.TypeName)]
+		return claimed && typeName(is.TypeName) != ""
+	}
+	used := map[string]bool{}
+	for _, is := range issues {
+		if ownType(is) {
+			used[typeKey(typeName(is.TypeName))] = true
+		}
+	}
 	var types []importedType
 	byName := map[string]int{}
 	add := func(jiraName string) {
-		name := workTypeLabel(jiraName)
+		name := typeName(jiraName)
 		k := typeKey(name)
 		if _, dup := byName[k]; dup || name == "" || !used[k] {
 			return
@@ -339,12 +357,10 @@ func importTypes(p *Project, issues []*Issue, wfs []Workflow) ([]importedType, m
 		types = append(types, importedType{name: name, color: workTypeColor(name), workflow: wf})
 	}
 	for _, it := range p.IssueTypes {
-		if !it.Subtask {
-			add(it.Name)
-		}
+		add(it.Name)
 	}
 	for _, is := range issues { // types a snapshot without the project's types still names
-		if !isSubtask(is) {
+		if ownType(is) {
 			add(is.TypeName)
 		}
 	}
@@ -356,10 +372,10 @@ func importTypes(p *Project, issues []*Issue, wfs []Workflow) ([]importedType, m
 	issueType := map[string]int{}
 	for _, is := range issues {
 		src := is
-		if parent, ok := byKey[is.ParentKey]; ok && isSubtask(is) && !isSubtask(parent) {
+		if parent, ok := byKey[is.ParentKey]; ok && !ownType(is) && !isSubtask(parent) {
 			src = parent
 		}
-		if i, ok := byName[typeKey(workTypeLabel(src.TypeName))]; ok {
+		if i, ok := byName[typeKey(typeName(src.TypeName))]; ok {
 			issueType[is.Key] = i
 		}
 	}
@@ -383,7 +399,7 @@ func planWorkflows(p *Project, issues []*Issue, kept []Workflow, states []Status
 	byClaim := map[string]int{}
 	for _, wf := range kept {
 		for _, t := range wf.IssueTypes {
-			byClaim[t] = counts[typeKey(workTypeLabel(t))]
+			byClaim[t] = counts[typeKey(typeName(t))]
 		}
 	}
 	defWorkflow := pickDefaultWorkflow(kept, byClaim)
