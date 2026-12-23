@@ -262,6 +262,21 @@ func (q *Queries) ListTaskTypesForTasks(ctx context.Context, taskIds []uuid.UUID
 	return items, nil
 }
 
+const shareTaskType = `-- name: ShareTaskType :one
+SELECT id FROM task_types
+WHERE id = $1
+FOR SHARE
+`
+
+// Keeps the type from being pointed at another workflow or deleted until commit.
+// Taken before ShareProjectWorkflows, the order a remap locks them in.
+func (q *Queries) ShareTaskType(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, shareTaskType, id)
+	var id_2 uuid.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
 const updateTaskType = `-- name: UpdateTaskType :one
 UPDATE task_types
 SET name = COALESCE($1, name),

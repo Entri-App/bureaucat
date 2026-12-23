@@ -587,6 +587,9 @@ type Querier interface {
 	// uses, so a reader holding several of them can't deadlock with a default swap.
 	// Rows read after waiting are their latest versions, so is_default is current.
 	ShareProjectWorkflows(ctx context.Context, projectID uuid.UUID) ([]Workflow, error)
+	// Keeps the type from being pointed at another workflow or deleted until commit.
+	// Taken before ShareProjectWorkflows, the order a remap locks them in.
+	ShareTaskType(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	// Mark the remaining closed-window rows processed so they are never emailed later.
 	SkipEmailNotifications(ctx context.Context, cutoff pgtype.Timestamptz) error
 	SoftDeleteComment(ctx context.Context, id uuid.UUID) error

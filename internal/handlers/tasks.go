@@ -636,41 +636,49 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		}
 		taskTypeID = pgtype.UUID{Bytes: id, Valid: true}
 	}
-	// The task follows its type's workflow, else the project's default.
-	wf, err := workflow.ForType(ctx, h.store, projectID, uuid.NullUUID{UUID: taskTypeID.Bytes, Valid: taskTypeID.Valid})
-	if err != nil {
-		return workflowHTTPError(err)
-	}
-	if req.StateID == nil {
-		// No state picked: an enforced workflow starts the task in its entry state,
-		// as a move does; otherwise the project's default state.
-		entry, err := destEntryState(ctx, h.store, projectID, wf)
-		var wfErr *workflow.Error
-		if err != nil && !errors.As(err, &wfErr) {
-			return workflowHTTPError(err)
-		}
-		// A workflow with no start state falls through: CheckEntry refuses the default.
-		if entry != nil {
-			stateID = entry.ID
-		} else {
-			defaultState, err := h.store.GetDefaultProjectState(ctx, projectID)
-			if err != nil {
-				return echo.NewHTTPError(http.StatusInternalServerError, "failed to get default state")
-			}
-			stateID = defaultState.ID
-		}
-	}
-	if err := workflow.CheckEntry(ctx, h.store, wf, stateID); err != nil {
-		return workflowHTTPError(err)
-	}
 	has := workflow.TaskFields{DueDate: req.DueDate != nil, Estimate: req.Estimate != nil}
 	for _, s := range req.Assignees {
 		if id, err := uuid.Parse(s); err == nil {
 			has.Assignees = append(has.Assignees, id)
 		}
 	}
-	if err := workflow.CheckRequiredFields(ctx, h.store, wf, stateID, has); err != nil {
-		return workflowHTTPError(err)
+	// wf is the workflow the task follows: its type's, else the project's default.
+	var wf workflow.Workflow
+	// startTask picks the task's state and checks the workflow's rules for it, in the
+	// create's transaction, so a remap of the type or a default swap can't slip in
+	// between the check and the insert.
+	startTask := func(q *store.Queries) error {
+		typeID := uuid.NullUUID{UUID: taskTypeID.Bytes, Valid: taskTypeID.Valid}
+		if err := shareTaskWorkflow(ctx, q, projectID, typeID); err != nil {
+			return err
+		}
+		var err error
+		if wf, err = workflow.ForType(ctx, q, projectID, typeID); err != nil {
+			return err
+		}
+		if req.StateID == nil {
+			// No state picked: an enforced workflow starts the task in its entry state,
+			// as a move does; otherwise the project's default state.
+			entry, err := destEntryState(ctx, q, projectID, wf)
+			var wfErr *workflow.Error
+			if err != nil && !errors.As(err, &wfErr) {
+				return err
+			}
+			// A workflow with no start state falls through: CheckEntry refuses the default.
+			if entry != nil {
+				stateID = entry.ID
+			} else {
+				defaultState, err := q.GetDefaultProjectState(ctx, projectID)
+				if err != nil {
+					return err
+				}
+				stateID = defaultState.ID
+			}
+		}
+		if err := workflow.CheckEntry(ctx, q, wf, stateID); err != nil {
+			return err
+		}
+		return workflow.CheckRequiredFields(ctx, q, wf, stateID, has)
 	}
 
 	priority := int32(0)
@@ -746,6 +754,10 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 	var task store.CreateTaskRow
 	var mentioned []uuid.UUID
 	create := func(q *store.Queries, feed *activity.Feed) error {
+		if err := startTask(q); err != nil {
+			return err
+		}
+		createParams.StateID = stateID
 		nextNumber, err := q.GetNextTaskNumber(ctx, projectID)
 		if err != nil {
 			return err
@@ -827,8 +839,12 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		if err == nil {
 			break
 		}
-		if violatesConstraint(err, taskTypeFKey) {
+		if violatesConstraint(err, taskTypeFKey) || errors.Is(err, errTaskTypeGone) {
 			return taskTypeDeleted()
+		}
+		var wfErr *workflow.Error
+		if errors.As(err, &wfErr) {
+			return workflowHTTPError(err)
 		}
 		if !isUniqueViolation(err) || attempt >= 9 {
 			log.Printf("tasks: failed to create task in project %s: %v", projectKey, err)
@@ -1135,6 +1151,22 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		newStateID = stateID.Bytes
 	}
 
+	// The type the task has after this update.
+	typeID := uuid.NullUUID{UUID: oldTask.TaskTypeID.Bytes, Valid: oldTask.TaskTypeID.Valid}
+	if req.TaskTypeID.Set {
+		typeID = uuid.NullUUID{}
+		if req.TaskTypeID.Value != nil {
+			typeID = uuid.NullUUID{UUID: *req.TaskTypeID.Value, Valid: true}
+		}
+	}
+	if typeChanged || stateID.Valid {
+		if err := shareTaskWorkflow(ctx, q, projectID, typeID); errors.Is(err, errTaskTypeGone) {
+			return taskTypeDeleted()
+		} else if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to update task")
+		}
+	}
+
 	// wf is the workflow the task follows after this update. It is read only when the
 	// state or the type may change; it stays zero otherwise.
 	var wf workflow.Workflow
@@ -1142,10 +1174,6 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	sameWorkflow := false
 	switch {
 	case typeChanged:
-		var typeID uuid.NullUUID
-		if req.TaskTypeID.Value != nil {
-			typeID = uuid.NullUUID{UUID: *req.TaskTypeID.Value, Valid: true}
-		}
 		if wf, err = workflow.ForType(ctx, q, projectID, typeID); err != nil {
 			return workflowHTTPError(err)
 		}
@@ -2419,6 +2447,8 @@ func taskTypeChanged(current pgtype.UUID, next *uuid.UUID) bool {
 
 var errTaskGone = errors.New("task not found")
 
+var errTaskTypeGone = errors.New("task type was deleted")
+
 // lockTaskByNumber row-locks the task in q's transaction and returns it as read after the lock,
 // so checks run against the version the write replaces. errTaskGone if it left the project.
 func lockTaskByNumber(ctx context.Context, q *store.Queries, projectID uuid.UUID, num int32) (store.GetTaskByProjectAndNumberRow, error) {
@@ -2435,6 +2465,26 @@ func lockTaskByNumber(ctx context.Context, q *store.Queries, projectID uuid.UUID
 		return locked, errTaskGone
 	}
 	return locked, nil
+}
+
+// shareTaskWorkflow share-locks what decides the workflow a task of typeID (invalid: no
+// type) in the project follows: the type, then every workflow of the project, in the
+// order checkTaskTypeRemap takes them. A remap of the type or a default swap committed
+// meanwhile is then read, and one not yet committed waits for this transaction, so the
+// workflow read after this call holds until commit. A type deleted meanwhile is
+// errTaskTypeGone.
+func shareTaskWorkflow(ctx context.Context, q *store.Queries, projectID uuid.UUID, typeID uuid.NullUUID) error {
+	if typeID.Valid {
+		_, err := q.ShareTaskType(ctx, typeID.UUID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errTaskTypeGone
+		}
+		if err != nil {
+			return err
+		}
+	}
+	_, err := q.ShareProjectWorkflows(ctx, projectID)
+	return err
 }
 
 // destTaskType returns the type of projectID named like typeID (case-insensitive),
@@ -2466,7 +2516,7 @@ func moveFailure(err error) (int, string) {
 	if errors.Is(err, errTaskGone) {
 		return http.StatusNotFound, "task not found"
 	}
-	if violatesConstraint(err, taskTypeFKey) {
+	if violatesConstraint(err, taskTypeFKey) || errors.Is(err, errTaskTypeGone) {
 		return http.StatusConflict, "task type was deleted"
 	}
 	return http.StatusInternalServerError, "failed to move task"
@@ -2585,7 +2635,11 @@ func (h *TaskHandler) moveOneWithinTx(ctx context.Context, q *store.Queries, tas
 	if err != nil {
 		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 	}
-	wf, err := workflow.ForType(ctx, q, dest.ID, uuid.NullUUID{UUID: destType.Bytes, Valid: destType.Valid})
+	destTypeID := uuid.NullUUID{UUID: destType.Bytes, Valid: destType.Valid}
+	if err := shareTaskWorkflow(ctx, q, dest.ID, destTypeID); err != nil {
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
+	}
+	wf, err := workflow.ForType(ctx, q, dest.ID, destTypeID)
 	if err != nil {
 		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 	}

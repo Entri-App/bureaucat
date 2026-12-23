@@ -18,6 +18,13 @@ FROM task_types
 WHERE id = sqlc.arg('id')
 FOR UPDATE;
 
+-- name: ShareTaskType :one
+-- Keeps the type from being pointed at another workflow or deleted until commit.
+-- Taken before ShareProjectWorkflows, the order a remap locks them in.
+SELECT id FROM task_types
+WHERE id = sqlc.arg('id')
+FOR SHARE;
+
 -- name: GetTaskTypeByName :one
 SELECT id, project_id, name, color, workflow_id, position, created_at
 FROM task_types

@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type workflowSummary struct {
@@ -981,5 +983,128 @@ func TestTypeChangeWithinSameWorkflowSkipsRequiredFields(t *testing.T) {
 	f.expectState(t, story.TaskNumber, "Review")
 	if got := getTypedTask(t, env.admin, f.p, story.TaskNumber); got.TaskType == nil || got.TaskType.ID != epic.ID {
 		t.Fatalf("task_type after change = %+v", got.TaskType)
+	}
+}
+
+// duringTx sends req while a transaction made by setup is open on its own connection,
+// and commits that transaction once req has finished or has waited a second for it.
+func duringTx(t *testing.T, setup func(pgx.Tx) error, req func() (int, []byte)) (int, []byte) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, env.dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if err := setup(tx); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		status int
+		body   []byte
+	}
+	done := make(chan result, 1)
+	go func() {
+		status, body := req()
+		done <- result{status, body}
+	}()
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(time.Second):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r.status == 0 {
+		r = <-done
+	}
+	return r.status, r.body
+}
+
+// remapTx points a task type at another workflow, as a remap that passed its guard does.
+func remapTx(typeID, workflowID uuid.UUID) func(pgx.Tx) error {
+	return func(tx pgx.Tx) error {
+		ctx := context.Background()
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM task_types WHERE id = $1 FOR UPDATE`, typeID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE task_types SET workflow_id = $2 WHERE id = $1`, typeID, workflowID)
+		return err
+	}
+}
+
+// TestTaskWritesWaitForTypeRemapAndDefaultSwap checks that a task's workflow is read
+// after a concurrent remap of its type, or a default swap, has committed, so neither
+// can strand the task in a state its workflow does not use.
+func TestTaskWritesWaitForTypeRemapAndDefaultSwap(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	triage := f.p.createWorkflow(t, "Triage", linearGraph(f.s["Review"], f.s["Done"]))
+	env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s/enabled", triage), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	newType := func(name string) taskTypeBody {
+		var tt taskTypeBody
+		env.admin.must(t, http.MethodPost, f.p.path("/task-types"), map[string]any{"name": name, "workflow_id": f.story}, http.StatusCreated, &tt)
+		return tt
+	}
+
+	// A state change: Todo→Review is a Story edge, but Triage does not use Todo.
+	moving := newType("Moving")
+	tk := f.newTask(t, &moving, "Todo")
+	status, body := duringTx(t, remapTx(moving.ID, triage), func() (int, []byte) {
+		return env.admin.call(http.MethodPatch, f.p.path("/tasks/%d", tk.TaskNumber), map[string]any{"state_id": f.s["Review"]})
+	})
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("state change during remap: got %d %s, want 422", status, body)
+	}
+	f.expectState(t, tk.TaskNumber, "Todo")
+
+	// A type change onto a type being remapped.
+	changing := newType("Changing")
+	untyped := f.newTask(t, nil, "Todo")
+	status, body = duringTx(t, remapTx(changing.ID, triage), func() (int, []byte) {
+		return env.admin.call(http.MethodPatch, f.p.path("/tasks/%d", untyped.TaskNumber), map[string]any{"task_type_id": changing.ID})
+	})
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("type change during remap: got %d %s, want 422", status, body)
+	}
+	if got := getTypedTask(t, env.admin, f.p, untyped.TaskNumber); got.TaskType != nil {
+		t.Fatalf("refused type change still applied: %+v", got.TaskType)
+	}
+
+	// A create of a type being remapped.
+	creating := newType("Creating")
+	status, body = duringTx(t, remapTx(creating.ID, triage), func() (int, []byte) {
+		return env.admin.call(http.MethodPost, f.p.path("/tasks"), map[string]any{"title": "x", "task_type_id": creating.ID, "state_id": f.s["Todo"]})
+	})
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("create during remap: got %d %s, want 422", status, body)
+	}
+
+	// Clearing the type while Triage becomes the default.
+	story := f.newTask(t, &f.storyType, "Todo")
+	status, body = duringTx(t, func(tx pgx.Tx) error {
+		ctx := context.Background()
+		if _, err := tx.Exec(ctx, `SELECT id FROM workflows WHERE project_id = $1 ORDER BY id FOR UPDATE`, f.p.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workflows SET is_default = FALSE WHERE project_id = $1 AND is_default`, f.p.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE workflows SET is_default = TRUE WHERE id = $1`, triage)
+		return err
+	}, func() (int, []byte) {
+		return env.admin.call(http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": nil})
+	})
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("clearing the type during a default swap: got %d %s, want 422", status, body)
+	}
+	if got := getTypedTask(t, env.admin, f.p, story.TaskNumber); got.TaskType == nil || got.TaskType.ID != f.storyType.ID {
+		t.Fatalf("refused type change still applied: %+v", got.TaskType)
 	}
 }
