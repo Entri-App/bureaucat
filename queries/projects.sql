@@ -360,13 +360,14 @@ WHERE id = sqlc.arg('id') AND project_id = sqlc.arg('project_id') AND deleted_at
 FOR UPDATE;
 
 -- name: MoveTask :one
--- Move a task to a different project, assigning a new project-local task number
--- and state. Cycle/module links and labels are handled separately by the caller.
+-- Move a task to a different project, assigning a new project-local task number,
+-- state and type (one of the target project's, or NULL). Cycle/module links and
+-- labels are handled separately by the caller.
 UPDATE tasks
 SET project_id = sqlc.arg('project_id'),
     task_number = sqlc.arg('task_number'),
     state_id = sqlc.arg('state_id'),
-    task_type_id = NULL,
+    task_type_id = sqlc.narg('task_type_id')::uuid,
     updated_at = NOW()
 WHERE id = sqlc.arg('id') AND deleted_at IS NULL
 RETURNING id, project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, created_at, updated_at, deleted_at, estimate;
@@ -395,8 +396,8 @@ WHERE t.parent_task_id = sqlc.arg('parent_id')::uuid AND t.deleted_at IS NULL
 ORDER BY t.task_number ASC;
 
 -- name: ListSubtaskIDsForMove :many
--- Child ids + number/state of a task, used to cascade and log a cross-project move.
-SELECT t.id, t.task_number, t.state_id, ps.name as state_name
+-- Child ids + number/state/type of a task, used to cascade and log a cross-project move.
+SELECT t.id, t.task_number, t.state_id, ps.name as state_name, t.task_type_id
 FROM tasks t
 JOIN project_states ps ON t.state_id = ps.id
 WHERE t.parent_task_id = sqlc.arg('parent_id')::uuid AND t.deleted_at IS NULL

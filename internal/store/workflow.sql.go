@@ -381,6 +381,28 @@ func (q *Queries) GetTaskRequiredFields(ctx context.Context, id uuid.UUID) (GetT
 	return i, err
 }
 
+const getTaskWorkflow = `-- name: GetTaskWorkflow :one
+SELECT w.id, w.name, w.enabled
+FROM task_workflows tw
+JOIN workflows w ON w.id = tw.workflow_id
+WHERE tw.task_id = $1
+`
+
+type GetTaskWorkflowRow struct {
+	ID      uuid.UUID `json:"id"`
+	Name    string    `json:"name"`
+	Enabled bool      `json:"enabled"`
+}
+
+// The workflow a task follows: its type's, else the project's default. No row when
+// there is none.
+func (q *Queries) GetTaskWorkflow(ctx context.Context, taskID uuid.UUID) (GetTaskWorkflowRow, error) {
+	row := q.db.QueryRow(ctx, getTaskWorkflow, taskID)
+	var i GetTaskWorkflowRow
+	err := row.Scan(&i.ID, &i.Name, &i.Enabled)
+	return i, err
+}
+
 const getWorkflow = `-- name: GetWorkflow :one
 SELECT id, project_id, name, is_default, enabled, created_at, updated_at
 FROM workflows
@@ -571,6 +593,7 @@ SELECT t.id, t.task_number, t.title, t.state_id
 FROM workflows w
 JOIN workflow_transitions wt ON wt.workflow_id = w.id AND wt.is_auto
 JOIN tasks t ON t.project_id = w.project_id AND t.state_id = wt.from_state_id
+JOIN task_workflows tw ON tw.task_id = t.id AND tw.workflow_id = w.id
 WHERE w.id = $1 AND t.deleted_at IS NULL
 `
 
@@ -581,7 +604,8 @@ type ListTasksInAutoTransitionStatesRow struct {
 	StateID    uuid.UUID `json:"state_id"`
 }
 
-// Tasks parked in the source state of one of the workflow's automatic transitions.
+// Tasks that follow the workflow and are parked in the source state of one of its
+// automatic transitions.
 func (q *Queries) ListTasksInAutoTransitionStates(ctx context.Context, workflowID uuid.UUID) ([]ListTasksInAutoTransitionStatesRow, error) {
 	rows, err := q.db.Query(ctx, listTasksInAutoTransitionStates, workflowID)
 	if err != nil {
@@ -899,6 +923,35 @@ type RenameWorkflowParams struct {
 func (q *Queries) RenameWorkflow(ctx context.Context, arg RenameWorkflowParams) error {
 	_, err := q.db.Exec(ctx, renameWorkflow, arg.Name, arg.ID)
 	return err
+}
+
+const resolveWorkflow = `-- name: ResolveWorkflow :one
+SELECT w.id, w.name, w.enabled
+FROM workflows w
+WHERE w.id = COALESCE(
+    (SELECT tt.workflow_id FROM task_types tt
+     WHERE tt.id = $1::uuid AND tt.project_id = $2),
+    (SELECT d.id FROM workflows d WHERE d.project_id = $2 AND d.is_default))
+`
+
+type ResolveWorkflowParams struct {
+	TaskTypeID pgtype.UUID `json:"task_type_id"`
+	ProjectID  uuid.UUID   `json:"project_id"`
+}
+
+type ResolveWorkflowRow struct {
+	ID      uuid.UUID `json:"id"`
+	Name    string    `json:"name"`
+	Enabled bool      `json:"enabled"`
+}
+
+// The workflow a task of the given type (NULL: no type) in the project follows: the
+// type's, else the project's default. No row when there is none.
+func (q *Queries) ResolveWorkflow(ctx context.Context, arg ResolveWorkflowParams) (ResolveWorkflowRow, error) {
+	row := q.db.QueryRow(ctx, resolveWorkflow, arg.TaskTypeID, arg.ProjectID)
+	var i ResolveWorkflowRow
+	err := row.Scan(&i.ID, &i.Name, &i.Enabled)
+	return i, err
 }
 
 const setDefaultWorkflow = `-- name: SetDefaultWorkflow :execrows

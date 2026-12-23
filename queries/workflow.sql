@@ -6,6 +6,24 @@ SELECT id, project_id, name, is_default, enabled, created_at, updated_at
 FROM workflows
 WHERE project_id = sqlc.arg('project_id') AND is_default;
 
+-- name: GetTaskWorkflow :one
+-- The workflow a task follows: its type's, else the project's default. No row when
+-- there is none.
+SELECT w.id, w.name, w.enabled
+FROM task_workflows tw
+JOIN workflows w ON w.id = tw.workflow_id
+WHERE tw.task_id = sqlc.arg('task_id');
+
+-- name: ResolveWorkflow :one
+-- The workflow a task of the given type (NULL: no type) in the project follows: the
+-- type's, else the project's default. No row when there is none.
+SELECT w.id, w.name, w.enabled
+FROM workflows w
+WHERE w.id = COALESCE(
+    (SELECT tt.workflow_id FROM task_types tt
+     WHERE tt.id = sqlc.narg('task_type_id')::uuid AND tt.project_id = sqlc.arg('project_id')),
+    (SELECT d.id FROM workflows d WHERE d.project_id = sqlc.arg('project_id') AND d.is_default));
+
 -- name: GetWorkflow :one
 SELECT id, project_id, name, is_default, enabled, created_at, updated_at
 FROM workflows
@@ -208,11 +226,13 @@ VALUES (sqlc.arg('workflow_id'), sqlc.arg('state_id'), sqlc.arg('action'), sqlc.
 ON CONFLICT DO NOTHING;
 
 -- name: ListTasksInAutoTransitionStates :many
--- Tasks parked in the source state of one of the workflow's automatic transitions.
+-- Tasks that follow the workflow and are parked in the source state of one of its
+-- automatic transitions.
 SELECT t.id, t.task_number, t.title, t.state_id
 FROM workflows w
 JOIN workflow_transitions wt ON wt.workflow_id = w.id AND wt.is_auto
 JOIN tasks t ON t.project_id = w.project_id AND t.state_id = wt.from_state_id
+JOIN task_workflows tw ON tw.task_id = t.id AND tw.workflow_id = w.id
 WHERE w.id = sqlc.arg('workflow_id') AND t.deleted_at IS NULL;
 
 -- name: CountDefaultFollowersOutsideWorkflow :one

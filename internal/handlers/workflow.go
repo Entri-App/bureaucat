@@ -213,10 +213,8 @@ func (h *TaskHandler) SaveWorkflow(c *echo.Context) error {
 	if err := tx.Commit(ctx); err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
 	}
-	wf, err := workflow.Default(ctx, h.store, projectID)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
-	}
+	// The workflow just saved, even if another became the default since.
+	wf := engineWorkflow(w)
 	h.catchUpAutoTransitions(c, projectID, wf)
 
 	resp, err := h.loadWorkflowByID(ctx, wf)
@@ -485,8 +483,12 @@ func setWorkflowEnabledTx(ctx context.Context, q *store.Queries, w store.Workflo
 	return nil
 }
 
-// catchUpAutoTransitions advances tasks already parked in a state whose automatic
-// transition in wf is now satisfied (e.g. the edge was added after they arrived), silently.
+// catchUpAutoTransitions advances tasks that follow wf and are already parked in a
+// state whose automatic transition in wf is now satisfied (e.g. the edge was added
+// after they arrived), silently. Only saving or enabling wf calls it: pointing a task
+// type at another workflow, or switching the default, does not move tasks, so tasks
+// that then follow a workflow with a satisfied automatic edge out of their state stay
+// put until they next change state or that workflow is saved again.
 func (h *TaskHandler) catchUpAutoTransitions(c *echo.Context, projectID uuid.UUID, wf workflow.Workflow) {
 	if wf.ID == uuid.Nil {
 		return
