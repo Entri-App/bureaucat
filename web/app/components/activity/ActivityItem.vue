@@ -51,6 +51,7 @@ const iconMap: Record<ActivityType, typeof Plus> = {
   auto_close_blocked: CircleAlert,
   link_added: LinkIcon,
   link_removed: Unlink,
+  task_type_changed: Tag,
 };
 
 const Icon = computed(() => iconMap[props.activity.activity_type] || Circle);
