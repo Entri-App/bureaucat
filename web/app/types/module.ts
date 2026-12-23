@@ -1,4 +1,4 @@
-import type { TaskAssignee, TaskLabel } from "./task";
+import type { TaskAssignee, TaskLabel, TaskTypeInfo } from "./task";
 
 export type ModuleStatus =
   | "backlog"
@@ -69,6 +69,7 @@ export interface ModuleTask {
   due_date?: string;
   assignees: TaskAssignee[];
   labels: TaskLabel[];
+  task_type: TaskTypeInfo | null;
   created_by: string;
   creator_first_name: string;
   creator_last_name: string;
