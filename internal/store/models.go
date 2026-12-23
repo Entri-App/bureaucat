@@ -35,6 +35,7 @@ const (
 	ActivityTypeAutoCloseBlocked ActivityType = "auto_close_blocked"
 	ActivityTypeLinkAdded        ActivityType = "link_added"
 	ActivityTypeLinkRemoved      ActivityType = "link_removed"
+	ActivityTypeTaskTypeChanged  ActivityType = "task_type_changed"
 )
 
 func (e *ActivityType) Scan(src interface{}) error {
@@ -682,6 +683,7 @@ type Task struct {
 	ParentTaskID pgtype.UUID        `json:"parent_task_id"`
 	Estimate     pgtype.Int4        `json:"estimate"`
 	SearchVector interface{}        `json:"search_vector"`
+	TaskTypeID   pgtype.UUID        `json:"task_type_id"`
 }
 
 type TaskAssignee struct {
@@ -749,6 +751,21 @@ type TaskTemplate struct {
 	DefaultLabels    []uuid.UUID        `json:"default_labels"`
 	DefaultAssignees []uuid.UUID        `json:"default_assignees"`
 	DefaultEstimate  pgtype.Int4        `json:"default_estimate"`
+}
+
+type TaskType struct {
+	ID         uuid.UUID          `json:"id"`
+	ProjectID  uuid.UUID          `json:"project_id"`
+	Name       string             `json:"name"`
+	Color      string             `json:"color"`
+	WorkflowID pgtype.UUID        `json:"workflow_id"`
+	Position   int32              `json:"position"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+type TaskWorkflow struct {
+	TaskID     uuid.UUID `json:"task_id"`
+	WorkflowID uuid.UUID `json:"workflow_id"`
 }
 
 type Upload struct {

@@ -145,6 +145,7 @@ type TaskResponse struct {
 	CreatorAvatarURL *string           `json:"creator_avatar_url,omitempty"`
 	Assignees       []AssigneeResponse `json:"assignees,omitempty"`
 	Labels          []TaskLabelInfo    `json:"labels,omitempty"`
+	TaskType        *TaskTypeInfo      `json:"task_type"`
 	CommentCount    int                `json:"comment_count"`
 	ParentTaskID     *uuid.UUID        `json:"parent_task_id,omitempty"`
 	ParentTaskNumber *int              `json:"parent_task_number,omitempty"`
@@ -204,6 +205,7 @@ type CreateTaskRequest struct {
 	DueDate     *time.Time `json:"due_date"`
 	Assignees   []string   `json:"assignees"`
 	Labels      []string   `json:"labels"`
+	TaskTypeID  *string    `json:"task_type_id"`
 	// ParentTaskNumber, when set, creates this task as a subtask of the given
 	// (project-local) parent task. One level only: the parent must not itself
 	// be a subtask.
@@ -223,6 +225,7 @@ type UpdateTaskRequest struct {
 	Estimate    NullableInt  `json:"estimate"`
 	StartDate   NullableTime `json:"start_date"`
 	DueDate     NullableTime `json:"due_date"`
+	TaskTypeID  NullableUUID `json:"task_type_id"`
 }
 
 // PaginatedTasksResponse represents a paginated list of tasks.
@@ -318,6 +321,15 @@ func (h *TaskHandler) respondTaskList(c *echo.Context, params store.FilterListPa
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task associations")
 	}
 
+	typeIDs := make([]uuid.UUID, len(tasks))
+	for i, t := range tasks {
+		typeIDs[i] = t.ID
+	}
+	typesByTask, err := typesForTasks(ctx, h.store, typeIDs)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task types")
+	}
+
 	var matches map[uuid.UUID]store.TaskMatch
 	if text := store.SearchTextFromTree(params.Tree); text != "" && len(tasks) > 0 {
 		ids := make([]uuid.UUID, len(tasks))
@@ -353,6 +365,7 @@ func (h *TaskHandler) respondTaskList(c *echo.Context, params store.FilterListPa
 			CreatorAvatarURL: textToStringPtr(t.CreatorAvatarUrl),
 			Assignees:        assigneesByTask[t.ID],
 			Labels:           labelsByTask[t.ID],
+			TaskType:         taskTypeInfoPtr(typesByTask, t.ID),
 			CommentCount:     int(t.CommentCount),
 			CreatedAt:        t.CreatedAt.Time,
 			UpdatedAt:        t.UpdatedAt.Time,
@@ -692,6 +705,18 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		labelsToAdd = append(labelsToAdd, label)
 	}
 
+	var taskTypeID pgtype.UUID
+	if req.TaskTypeID != nil {
+		id, err := uuid.Parse(*req.TaskTypeID)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, "invalid task_type_id")
+		}
+		if _, err := taskTypeInProject(ctx, h.store, projectID, id); err != nil {
+			return err
+		}
+		taskTypeID = pgtype.UUID{Bytes: id, Valid: true}
+	}
+
 	createParams := store.CreateTaskParams{
 		ProjectID:    projectID,
 		Title:        req.Title,
@@ -703,6 +728,7 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		DueDate:      timePtrToTimestamptz(req.DueDate),
 		ParentTaskID: parentTaskID,
 		Estimate:     intToPgtypeInt4(req.Estimate),
+		TaskTypeID:   taskTypeID,
 	}
 	var task store.CreateTaskRow
 	var mentioned []uuid.UUID
@@ -834,6 +860,10 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 	// Get assignees and labels
 	assignees := h.getTaskAssignees(ctx, task.ID)
 	labels := h.getTaskLabels(ctx, task.ID)
+	taskType, err := taskTypeOf(ctx, h.store, task.ID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task type")
+	}
 
 	return c.JSON(http.StatusCreated, TaskResponse{
 		ID:              fullTask.ID,
@@ -857,6 +887,7 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		CreatorAvatarURL: textToStringPtr(fullTask.CreatorAvatarUrl),
 		Assignees:       assignees,
 		Labels:          labels,
+		TaskType:        taskType,
 		ParentTaskID:     pgUUIDToUUIDPtr(fullTask.ParentTaskID),
 		ParentTaskNumber: pgInt4ToIntPtr(fullTask.ParentTaskNumber),
 		ParentTaskTitle:  textToStringPtr(fullTask.ParentTaskTitle),
@@ -908,6 +939,10 @@ func (h *TaskHandler) GetTask(c *echo.Context) error {
 	assignees := h.getTaskAssignees(ctx, task.ID)
 	labels := h.getTaskLabels(ctx, task.ID)
 	cycleID, cycleTitle := h.getTaskCycle(ctx, task.ID)
+	taskType, err := taskTypeOf(ctx, h.store, task.ID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task type")
+	}
 
 	return c.JSON(http.StatusOK, TaskResponse{
 		ID:              task.ID,
@@ -931,6 +966,7 @@ func (h *TaskHandler) GetTask(c *echo.Context) error {
 		CreatorAvatarURL: textToStringPtr(task.CreatorAvatarUrl),
 		Assignees:       assignees,
 		Labels:          labels,
+		TaskType:        taskType,
 		ParentTaskID:     pgUUIDToUUIDPtr(task.ParentTaskID),
 		ParentTaskNumber: pgInt4ToIntPtr(task.ParentTaskNumber),
 		ParentTaskTitle:  textToStringPtr(task.ParentTaskTitle),
@@ -1108,6 +1144,22 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		return err
 	}
 
+	var newType, oldType *store.TaskType
+	if req.TaskTypeID.Set {
+		if req.TaskTypeID.Value != nil {
+			tt, err := taskTypeInProject(ctx, q, projectID, *req.TaskTypeID.Value)
+			if err != nil {
+				return err
+			}
+			newType = &tt
+		}
+		if oldTask.TaskTypeID.Valid {
+			if tt, err := q.GetTaskType(ctx, oldTask.TaskTypeID.Bytes); err == nil {
+				oldType = &tt
+			}
+		}
+	}
+
 	task, err := q.UpdateTask(ctx, store.UpdateTaskParams{
 		ID:              oldTask.ID,
 		ProjectID:       projectID,
@@ -1121,6 +1173,8 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		DueDate:         dueDateArg,
 		UpdateEstimate:  req.Estimate.Set,
 		Estimate:        intToPgtypeInt4(req.Estimate.Value),
+		SetTaskType:     req.TaskTypeID.Set,
+		TaskTypeID:      uuidPtrToPgtype(req.TaskTypeID.Value),
 	})
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to update task")
@@ -1200,6 +1254,15 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 			})
 		}
 	}
+	if req.TaskTypeID.Set && ((newType == nil) != (oldType == nil) || (newType != nil && oldType != nil && newType.ID != oldType.ID)) {
+		feed.Log(ctx, activity.LogActivityParams{
+			TaskID:       task.ID,
+			ActivityType: activity.TaskTypeChanged,
+			ActorID:      userID,
+			OldValue:     taskTypeActivityValue(oldType),
+			NewValue:     taskTypeActivityValue(newType),
+		})
+	}
 	// Logged last, so the workflow entries that follow stay next to it in the feed.
 	stateChanged := stateID.Valid && stateID.Bytes != oldTask.StateID
 	if stateChanged {
@@ -1249,6 +1312,10 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	// Get assignees and labels
 	assignees := h.getTaskAssignees(ctx, task.ID)
 	labels := h.getTaskLabels(ctx, task.ID)
+	taskType, err := taskTypeOf(ctx, h.store, task.ID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task type")
+	}
 
 	return c.JSON(http.StatusOK, TaskResponse{
 		ID:              fullTask.ID,
@@ -1272,6 +1339,7 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		CreatorAvatarURL: textToStringPtr(fullTask.CreatorAvatarUrl),
 		Assignees:       assignees,
 		Labels:          labels,
+		TaskType:        taskType,
 		SubtaskCount:    int(fullTask.SubtaskCount),
 		CommentCount:    int(fullTask.CommentCount),
 		CreatedAt:       fullTask.CreatedAt.Time,
@@ -2959,4 +3027,19 @@ func workflowHTTPError(err error) error {
 		return echo.NewHTTPError(wfErr.Status, wfErr.Message)
 	}
 	return echo.NewHTTPError(http.StatusInternalServerError, "failed to check workflow rules")
+}
+
+func taskTypeInfoPtr(m map[uuid.UUID]TaskTypeInfo, id uuid.UUID) *TaskTypeInfo {
+	if info, ok := m[id]; ok {
+		return &info
+	}
+	return nil
+}
+
+// taskTypeActivityValue is the old/new value of a task_type_changed entry; nil for no type.
+func taskTypeActivityValue(t *store.TaskType) any {
+	if t == nil {
+		return nil
+	}
+	return map[string]any{"task_type_id": t.ID.String(), "name": t.Name}
 }

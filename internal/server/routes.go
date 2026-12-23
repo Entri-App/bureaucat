@@ -243,6 +243,12 @@ func (s *Server) registerRoutes() {
 			projectGroup.PATCH("/labels/:labelId", s.projectHandler.UpdateLabel, auth.ProjectRoleMiddleware("admin"))
 			projectGroup.DELETE("/labels/:labelId", s.projectHandler.DeleteLabel, auth.ProjectRoleMiddleware("admin"))
 
+			// Task types
+			projectGroup.GET("/task-types", s.projectHandler.ListTaskTypes)
+			projectGroup.POST("/task-types", s.projectHandler.CreateTaskType, auth.ProjectRoleMiddleware("admin"))
+			projectGroup.PATCH("/task-types/:typeId", s.projectHandler.UpdateTaskType, auth.ProjectRoleMiddleware("admin"))
+			projectGroup.DELETE("/task-types/:typeId", s.projectHandler.DeleteTaskType, auth.ProjectRoleMiddleware("admin"))
+
 			// Task templates
 			projectGroup.GET("/templates", s.projectHandler.ListTemplates)
 			projectGroup.POST("/templates", s.projectHandler.CreateTemplate, auth.ProjectRoleMiddleware("admin"))

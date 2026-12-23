@@ -603,8 +603,8 @@ func (q *Queries) CreateProjectState(ctx context.Context, arg CreateProjectState
 
 const createTask = `-- name: CreateTask :one
 
-INSERT INTO tasks (project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, estimate)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+INSERT INTO tasks (project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, estimate, task_type_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 RETURNING id, project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, created_at, updated_at, deleted_at, estimate
 `
 
@@ -620,6 +620,7 @@ type CreateTaskParams struct {
 	DueDate      pgtype.Timestamptz `json:"due_date"`
 	ParentTaskID pgtype.UUID        `json:"parent_task_id"`
 	Estimate     pgtype.Int4        `json:"estimate"`
+	TaskTypeID   pgtype.UUID        `json:"task_type_id"`
 }
 
 type CreateTaskRow struct {
@@ -654,6 +655,7 @@ func (q *Queries) CreateTask(ctx context.Context, arg CreateTaskParams) (CreateT
 		arg.DueDate,
 		arg.ParentTaskID,
 		arg.Estimate,
+		arg.TaskTypeID,
 	)
 	var i CreateTaskRow
 	err := row.Scan(
@@ -1292,7 +1294,7 @@ func (q *Queries) GetTaskByID(ctx context.Context, id uuid.UUID) (GetTaskByIDRow
 }
 
 const getTaskByProjectAndNumber = `-- name: GetTaskByProjectAndNumber :one
-SELECT t.id, t.project_id, t.task_number, t.title, t.description, t.state_id, t.priority, t.created_by, t.start_date, t.due_date, t.parent_task_id, t.created_at, t.updated_at, t.deleted_at, t.estimate,
+SELECT t.id, t.project_id, t.task_number, t.title, t.description, t.state_id, t.priority, t.created_by, t.start_date, t.due_date, t.parent_task_id, t.created_at, t.updated_at, t.deleted_at, t.estimate, t.task_type_id,
        p.project_key,
        ps.name as state_name, ps.state_type, ps.color as state_color,
        u.username as creator_username, u.first_name as creator_first_name, u.last_name as creator_last_name, u.avatar_url as creator_avatar_url,
@@ -1328,6 +1330,7 @@ type GetTaskByProjectAndNumberRow struct {
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
 	Estimate         pgtype.Int4        `json:"estimate"`
+	TaskTypeID       pgtype.UUID        `json:"task_type_id"`
 	ProjectKey       string             `json:"project_key"`
 	StateName        string             `json:"state_name"`
 	StateType        string             `json:"state_type"`
@@ -1361,6 +1364,7 @@ func (q *Queries) GetTaskByProjectAndNumber(ctx context.Context, arg GetTaskByPr
 		&i.UpdatedAt,
 		&i.DeletedAt,
 		&i.Estimate,
+		&i.TaskTypeID,
 		&i.ProjectKey,
 		&i.StateName,
 		&i.StateType,
@@ -3257,6 +3261,7 @@ UPDATE tasks
 SET project_id = $1,
     task_number = $2,
     state_id = $3,
+    task_type_id = NULL,
     updated_at = NOW()
 WHERE id = $4 AND deleted_at IS NULL
 RETURNING id, project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, created_at, updated_at, deleted_at, estimate
@@ -3862,8 +3867,9 @@ SET title = COALESCE($1, title),
     start_date = CASE WHEN $5::bool THEN $6 ELSE start_date END,
     due_date = CASE WHEN $7::bool THEN $8 ELSE due_date END,
     estimate = CASE WHEN $9::bool THEN $10::int ELSE estimate END,
+    task_type_id = CASE WHEN $11::bool THEN $12::uuid ELSE task_type_id END,
     updated_at = NOW()
-WHERE id = $11 AND project_id = $12 AND deleted_at IS NULL
+WHERE id = $13 AND project_id = $14 AND deleted_at IS NULL
 RETURNING id, project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, created_at, updated_at, deleted_at, estimate
 `
 
@@ -3878,6 +3884,8 @@ type UpdateTaskParams struct {
 	DueDate         pgtype.Timestamptz `json:"due_date"`
 	UpdateEstimate  bool               `json:"update_estimate"`
 	Estimate        pgtype.Int4        `json:"estimate"`
+	SetTaskType     bool               `json:"set_task_type"`
+	TaskTypeID      pgtype.UUID        `json:"task_type_id"`
 	ID              uuid.UUID          `json:"id"`
 	ProjectID       uuid.UUID          `json:"project_id"`
 }
@@ -3912,6 +3920,8 @@ func (q *Queries) UpdateTask(ctx context.Context, arg UpdateTaskParams) (UpdateT
 		arg.DueDate,
 		arg.UpdateEstimate,
 		arg.Estimate,
+		arg.SetTaskType,
+		arg.TaskTypeID,
 		arg.ID,
 		arg.ProjectID,
 	)
