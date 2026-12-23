@@ -110,7 +110,8 @@ const columns = computed<BoardColumn[]>(() => {
 
     case "state": {
       const sorted = [...props.states].sort(
-        (a, b) => STATE_TYPE_ORDER.indexOf(a.state_type) - STATE_TYPE_ORDER.indexOf(b.state_type)
+        (a, b) =>
+          STATE_TYPE_ORDER.indexOf(a.state_type) - STATE_TYPE_ORDER.indexOf(b.state_type) || a.position - b.position
       );
       // Views can't filter by task type, so columns follow the default workflow.
       const defaultWorkflow = workflowForTask(
@@ -120,11 +121,9 @@ const columns = computed<BoardColumn[]>(() => {
       );
       const flow = workflowBoardOrder(defaultWorkflow, sorted);
       const reachable = new Set(flow?.reachable);
-      const byId = new Map(sorted.map((s) => [s.id, s]));
-      const ordered = flow
-        ? [...flow.reachable.map((id) => byId.get(id)!), ...sorted.filter((s) => !reachable.has(s.id))]
-        : sorted;
-      return ordered
+      // Columns keep the project's state order (group, then position), so a state only a
+      // type workflow uses sits with its group instead of trailing after Done.
+      return sorted
         .map((s) => ({
           id: `state:${s.id}`,
           label: s.name,
