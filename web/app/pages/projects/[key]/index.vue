@@ -1007,6 +1007,10 @@ onMounted(async () => {
 
               <Separator />
 
+              <TaskTypesManager :project-key="projectKey" :is-admin="isAdmin" />
+
+              <Separator />
+
               <TemplatesManager
                 :templates="templates"
                 :labels="labels"
