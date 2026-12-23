@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -159,4 +160,55 @@ func TestTaskTypeChangeIsLogged(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(body), "task_type_changed") {
 		t.Fatalf("activity: %d %s", status, body)
 	}
+}
+
+func TestTaskTypeInCycleAndModuleLists(t *testing.T) {
+	t.Parallel()
+	p := newProject(t)
+
+	var bug taskTypeBody
+	env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": "Bug", "color": "#ef4444"}, http.StatusCreated, &bug)
+	typed := env.admin.createTask(t, p, map[string]any{"task_type_id": bug.ID.String()})
+	plain := env.admin.createTask(t, p, map[string]any{})
+
+	var cycle, module struct {
+		ID uuid.UUID `json:"id"`
+	}
+	env.admin.must(t, http.MethodPost, p.path("/cycles"), map[string]any{
+		"title":      "C",
+		"start_date": time.Now().AddDate(0, 0, -1).Format("2006-01-02"),
+		"end_date":   time.Now().AddDate(0, 0, 7).Format("2006-01-02"),
+	}, http.StatusCreated, &cycle)
+	env.admin.must(t, http.MethodPost, p.path("/modules"), map[string]any{"title": "M"}, http.StatusCreated, &module)
+	body := map[string]any{"task_ids": []uuid.UUID{typed.ID, plain.ID}}
+	env.admin.must(t, http.MethodPost, p.path("/cycles/%s/tasks", cycle.ID), body, http.StatusOK, nil)
+	env.admin.must(t, http.MethodPost, p.path("/modules/%s/tasks", module.ID), body, http.StatusOK, nil)
+
+	check := func(what, path string) {
+		var rows []struct {
+			ID       uuid.UUID `json:"id"`
+			TaskType *struct {
+				ID   uuid.UUID `json:"id"`
+				Name string    `json:"name"`
+			} `json:"task_type"`
+		}
+		env.admin.must(t, http.MethodGet, path, nil, http.StatusOK, &rows)
+		if len(rows) != 2 {
+			t.Fatalf("%s: %d rows", what, len(rows))
+		}
+		for _, r := range rows {
+			switch r.ID {
+			case typed.ID:
+				if r.TaskType == nil || r.TaskType.ID != bug.ID || r.TaskType.Name != "Bug" {
+					t.Fatalf("%s: typed task_type = %+v", what, r.TaskType)
+				}
+			case plain.ID:
+				if r.TaskType != nil {
+					t.Fatalf("%s: untyped task_type = %+v", what, r.TaskType)
+				}
+			}
+		}
+	}
+	check("cycle", p.path("/cycles/%s/tasks", cycle.ID))
+	check("module", p.path("/modules/%s/tasks", module.ID))
 }
