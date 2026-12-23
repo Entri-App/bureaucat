@@ -337,6 +337,14 @@ func (s *Server) registerRoutes() {
 				projectGroup.GET("/workflow", s.taskHandler.GetWorkflow)
 				projectGroup.PUT("/workflow", s.taskHandler.SaveWorkflow, auth.ProjectRoleMiddleware("admin"))
 				projectGroup.PUT("/workflow/enabled", s.taskHandler.SetWorkflowEnabled, auth.ProjectRoleMiddleware("admin"))
+				// Several workflows per project; the routes above act on the default.
+				projectGroup.GET("/workflows", s.taskHandler.ListWorkflows)
+				projectGroup.POST("/workflows", s.taskHandler.CreateWorkflow, auth.ProjectRoleMiddleware("admin"))
+				projectGroup.GET("/workflows/:workflowId", s.taskHandler.GetWorkflowByID)
+				projectGroup.PUT("/workflows/:workflowId", s.taskHandler.UpdateWorkflow, auth.ProjectRoleMiddleware("admin"))
+				projectGroup.DELETE("/workflows/:workflowId", s.taskHandler.DeleteWorkflow, auth.ProjectRoleMiddleware("admin"))
+				projectGroup.PUT("/workflows/:workflowId/enabled", s.taskHandler.SetWorkflowEnabledByID, auth.ProjectRoleMiddleware("admin"))
+				projectGroup.PUT("/workflows/:workflowId/default", s.taskHandler.SetDefaultWorkflow, auth.ProjectRoleMiddleware("admin"))
 
 				// Git: auto-close settings, linked pull requests and manual links
 				projectGroup.GET("/git/settings", s.taskHandler.GetProjectGitSettings, auth.ProjectRoleMiddleware("admin"))

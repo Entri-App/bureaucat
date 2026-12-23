@@ -183,7 +183,7 @@ func New(devMode bool, dbURL string, authConfig AuthConfig, distFS fs.FS) (*Serv
 
 		// Initialize workspace, project and task handlers
 		srv.workspaceHandler = handlers.NewWorkspaceHandler(srv.store)
-		srv.projectHandler = handlers.NewProjectHandler(srv.store)
+		srv.projectHandler = handlers.NewProjectHandler(srv.store, srv.pool)
 		srv.pageHandler = handlers.NewPageHandler(srv.store)
 		srv.taskHandler = handlers.NewTaskHandler(srv.store, srv.pool, store.NewFilterRunner(srv.pool), srv.activityService, srv.notificationService)
 		srv.viewHandler = handlers.NewViewHandler(srv.store)

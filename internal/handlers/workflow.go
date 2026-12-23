@@ -2,11 +2,14 @@ package handlers
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/labstack/echo/v5"
 
 	"bureaucat/internal/activity"
@@ -89,6 +92,11 @@ func (h *TaskHandler) GetWorkflow(c *echo.Context) error {
 
 // loadWorkflowByID reads wf's graph. The zero Workflow reads as not configured.
 func (h *TaskHandler) loadWorkflowByID(ctx context.Context, wf workflow.Workflow) (WorkflowResponse, error) {
+	return loadWorkflowGraph(ctx, h.store, wf)
+}
+
+// loadWorkflowGraph reads wf's graph through q, which may be a transaction.
+func loadWorkflowGraph(ctx context.Context, q store.Querier, wf workflow.Workflow) (WorkflowResponse, error) {
 	resp := WorkflowResponse{
 		States:      []WorkflowStateConfig{},
 		Transitions: []WorkflowTransitionConfig{},
@@ -99,11 +107,11 @@ func (h *TaskHandler) loadWorkflowByID(ctx context.Context, wf workflow.Workflow
 	resp.Configured = true
 	resp.Enabled = wf.Enabled
 
-	states, err := h.store.ListWorkflowStates(ctx, wf.ID)
+	states, err := q.ListWorkflowStates(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
-	actions, err := h.store.ListWorkflowStateActions(ctx, wf.ID)
+	actions, err := q.ListWorkflowStateActions(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
@@ -128,15 +136,15 @@ func (h *TaskHandler) loadWorkflowByID(ctx context.Context, wf workflow.Workflow
 		}
 	}
 
-	transitions, err := h.store.ListWorkflowTransitions(ctx, wf.ID)
+	transitions, err := q.ListWorkflowTransitions(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
-	movers, err := h.store.ListWorkflowTransitionMovers(ctx, wf.ID)
+	movers, err := q.ListWorkflowTransitionMovers(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
-	requirements, err := h.store.ListWorkflowTransitionRequirements(ctx, wf.ID)
+	requirements, err := q.ListWorkflowTransitionRequirements(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
@@ -185,7 +193,87 @@ func (h *TaskHandler) SaveWorkflow(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid request body")
 	}
 	ctx := c.Request().Context()
+	if err := h.validateWorkflowRequest(ctx, projectID, req); err != nil {
+		return err
+	}
 
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
+	}
+	defer tx.Rollback(ctx)
+	q := store.New(tx)
+	w, err := lockOrCreateDefaultWorkflow(ctx, q, projectID)
+	if err != nil {
+		return err
+	}
+	if err := saveWorkflowTx(ctx, q, projectID, w.ID, req); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
+	}
+	wf, err := workflow.Default(ctx, h.store, projectID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
+	}
+	h.catchUpAutoTransitions(c, projectID, wf)
+
+	resp, err := h.loadWorkflowByID(ctx, wf)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
+	}
+	return c.JSON(http.StatusOK, resp)
+}
+
+// lockDefaultWorkflow row-locks the project's default workflow; found is false when
+// the project has none. It reads twice, because a default swap committed while the
+// first read waited hides both the old default and the new one from that read.
+func lockDefaultWorkflow(ctx context.Context, q *store.Queries, projectID uuid.UUID) (w store.Workflow, found bool, err error) {
+	for range 2 {
+		w, err = q.GetDefaultWorkflowForUpdate(ctx, projectID)
+		if err == nil {
+			return w, true, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return w, false, err
+		}
+	}
+	return store.Workflow{}, false, nil
+}
+
+// lockOrCreateDefaultWorkflow row-locks the project's default workflow for the old
+// single-workflow endpoints, creating it as "Default" on a project with no workflow.
+// A project with workflows always has a default, so the create only races with
+// another first save; the loser reads the winner's default.
+func lockOrCreateDefaultWorkflow(ctx context.Context, q *store.Queries, projectID uuid.UUID) (store.Workflow, error) {
+	fail := echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
+	w, found, err := lockDefaultWorkflow(ctx, q, projectID)
+	if err != nil {
+		return w, fail
+	}
+	if found {
+		return w, nil
+	}
+	w, err = q.CreateDefaultWorkflowIfMissing(ctx, projectID)
+	if err == nil {
+		return w, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return w, fail
+	}
+	w, found, err = lockDefaultWorkflow(ctx, q, projectID)
+	if err != nil {
+		return w, fail
+	}
+	if !found {
+		return w, echo.NewHTTPError(http.StatusConflict, `the project has a workflow named "Default" but no default workflow; choose a default workflow first`)
+	}
+	return w, nil
+}
+
+// validateWorkflowRequest checks a graph against the project's states and members.
+func (h *TaskHandler) validateWorkflowRequest(ctx context.Context, projectID uuid.UUID, req SaveWorkflowRequest) error {
 	projectStates, err := h.store.ListProjectStates(ctx, projectID)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load states")
@@ -240,34 +328,7 @@ func (h *TaskHandler) SaveWorkflow(c *echo.Context) error {
 	if msg := validateAutoTransitions(req.Transitions, seenStates); msg != "" {
 		return echo.NewHTTPError(http.StatusBadRequest, msg)
 	}
-
-	tx, err := h.pool.Begin(ctx)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
-	}
-	defer tx.Rollback(ctx)
-	q := store.New(tx)
-	workflowID, err := q.UpsertDefaultWorkflow(ctx, projectID)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
-	}
-	if err := saveWorkflowTx(c, q, projectID, workflowID, req); err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
-	}
-	wf, err := workflow.Default(ctx, h.store, projectID)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
-	}
-	h.catchUpAutoTransitions(c, projectID, wf)
-
-	resp, err := h.loadWorkflowByID(ctx, wf)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
-	}
-	return c.JSON(http.StatusOK, resp)
+	return nil
 }
 
 // validateAutoTransitions returns why the automatic transitions are invalid, or "".
@@ -300,8 +361,10 @@ func validateAutoTransitions(transitions []WorkflowTransitionConfig, inWorkflow 
 }
 
 // saveWorkflowTx replaces the graph of workflow workflowID, which belongs to projectID.
-func saveWorkflowTx(c *echo.Context, q *store.Queries, projectID, workflowID uuid.UUID, req SaveWorkflowRequest) error {
-	ctx := c.Request().Context()
+func saveWorkflowTx(ctx context.Context, q *store.Queries, projectID, workflowID uuid.UUID, req SaveWorkflowRequest) error {
+	if err := q.TouchWorkflow(ctx, workflowID); err != nil {
+		return err
+	}
 	if err := q.DeleteWorkflowTransitions(ctx, workflowID); err != nil {
 		return err
 	}
@@ -371,23 +434,29 @@ func (h *TaskHandler) SetWorkflowEnabled(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid request body")
 	}
 	ctx := c.Request().Context()
-	wf, err := workflow.Default(ctx, h.store, projectID)
+	tx, err := h.pool.Begin(ctx)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to update workflow")
 	}
-	var rows int64
-	if wf.ID != uuid.Nil {
-		rows, err = h.store.SetWorkflowEnabled(ctx, store.SetWorkflowEnabledParams{ID: wf.ID, Enabled: req.Enabled})
-		if err != nil {
-			return echo.NewHTTPError(http.StatusInternalServerError, "failed to update workflow")
+	defer tx.Rollback(ctx)
+	q := store.New(tx)
+	w, found, err := lockDefaultWorkflow(ctx, q, projectID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to update workflow")
+	}
+	if !found {
+		if req.Enabled {
+			return echo.NewHTTPError(http.StatusBadRequest, "save a workflow before enabling it")
 		}
+		return c.JSON(http.StatusOK, WorkflowResponse{States: []WorkflowStateConfig{}, Transitions: []WorkflowTransitionConfig{}})
 	}
-	if rows == 0 && req.Enabled {
-		return echo.NewHTTPError(http.StatusBadRequest, "save a workflow before enabling it")
+	if err := setWorkflowEnabledTx(ctx, q, w, req.Enabled); err != nil {
+		return err
 	}
-	if rows > 0 {
-		wf.Enabled = req.Enabled
+	if err := tx.Commit(ctx); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to update workflow")
 	}
+	wf := workflow.Workflow{ID: w.ID, Name: w.Name, Enabled: req.Enabled}
 	if req.Enabled {
 		h.catchUpAutoTransitions(c, projectID, wf)
 	}
@@ -396,6 +465,24 @@ func (h *TaskHandler) SetWorkflowEnabled(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
 	}
 	return c.JSON(http.StatusOK, resp)
+}
+
+// setWorkflowEnabledTx switches enforcement of w, which the caller has row-locked.
+// A workflow with no states would refuse every task, so it cannot be enabled.
+func setWorkflowEnabledTx(ctx context.Context, q *store.Queries, w store.Workflow, enabled bool) error {
+	if enabled {
+		n, err := q.CountWorkflowStates(ctx, w.ID)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to update workflow")
+		}
+		if n == 0 {
+			return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("add states to the %q workflow before enabling it", w.Name))
+		}
+	}
+	if _, err := q.SetWorkflowEnabled(ctx, store.SetWorkflowEnabledParams{ID: w.ID, Enabled: enabled}); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to update workflow")
+	}
+	return nil
 }
 
 // catchUpAutoTransitions advances tasks already parked in a state whose automatic

@@ -12,6 +12,12 @@ SELECT id, project_id, name, color, workflow_id, position, created_at
 FROM task_types
 WHERE id = sqlc.arg('id');
 
+-- name: GetTaskTypeForUpdate :one
+SELECT id, project_id, name, color, workflow_id, position, created_at
+FROM task_types
+WHERE id = sqlc.arg('id')
+FOR UPDATE;
+
 -- name: GetTaskTypeByName :one
 SELECT id, project_id, name, color, workflow_id, position, created_at
 FROM task_types
@@ -48,3 +54,12 @@ WHERE t.id = ANY(@task_ids::uuid[]);
 -- Soft-deleted tasks no longer count as users of a type, but still hold its foreign key.
 UPDATE tasks SET task_type_id = NULL
 WHERE task_type_id = sqlc.arg('task_type_id') AND deleted_at IS NOT NULL;
+
+-- name: CountTasksOfTypeOutsideWorkflow :one
+-- Live tasks of the type whose state the workflow does not use.
+SELECT COUNT(*)::int FROM tasks t
+WHERE t.task_type_id = sqlc.arg('task_type_id') AND t.deleted_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM workflow_states ws
+      WHERE ws.workflow_id = sqlc.arg('workflow_id') AND ws.state_id = t.state_id
+  );

@@ -77,6 +77,16 @@ var nonCatalogRoutes = map[string]bool{
 	"PATCH /api/v1/projects/{}/task-types/{}":  true,
 	"DELETE /api/v1/projects/{}/task-types/{}": true,
 
+	// Several workflows per project: settings-only until the assistant learns them;
+	// get_workflow, save_workflow and set_workflow_enabled act on the default.
+	"GET /api/v1/projects/{}/workflows":            true,
+	"POST /api/v1/projects/{}/workflows":           true,
+	"GET /api/v1/projects/{}/workflows/{}":         true,
+	"PUT /api/v1/projects/{}/workflows/{}":         true,
+	"DELETE /api/v1/projects/{}/workflows/{}":      true,
+	"PUT /api/v1/projects/{}/workflows/{}/enabled": true,
+	"PUT /api/v1/projects/{}/workflows/{}/default": true,
+
 	// Emoji reactions are UI-only.
 	"GET /api/v1/projects/{}/tasks/{}/reactions":                true,
 	"POST /api/v1/projects/{}/tasks/{}/reactions":               true,
