@@ -26,7 +26,7 @@ func TestMergeWorkflowsExpandsGlobalsAndJoinsSharedStatuses(t *testing.T) {
 			{Name: "Hold", ToID: "hold"},
 			{Name: "Done", FromIDs: []string{"doing"}, ToID: "done", Rules: []string{"fieldRequired duedate"}},
 		}},
-	})
+	}, nil)
 	// A global transition comes from every other status of its own workflow, never from itself;
 	// the bug workflow's repeat of Done adds no second edge or rule.
 	if got := edgeList(g); got != "backlog>hold,doing>hold,done>hold,doing>done,todo>hold" {
@@ -35,9 +35,10 @@ func TestMergeWorkflowsExpandsGlobalsAndJoinsSharedStatuses(t *testing.T) {
 	if strings.Join(g.entries, ",") != "backlog,todo" {
 		t.Fatalf("entries = %v", g.entries)
 	}
-	// The due date is kept, on the state the transition leads to; story points are not.
-	if strings.Join(g.rules, ",") != "Done: fieldRequired customfield_10026" || !g.dueDate["done"] || len(g.dueDate) != 1 {
-		t.Fatalf("rules = %v, due date = %v", g.rules, g.dueDate)
+	// The due date is kept, on the state the transition leads to; a field the site does
+	// not know as story points is not.
+	if strings.Join(g.rules, ",") != "Done: fieldRequired customfield_10026" || g.required["done"] != (requiredFields{DueDate: true}) || len(g.required) != 1 {
+		t.Fatalf("rules = %v, required = %v", g.rules, g.required)
 	}
 	if !g.statuses["todo"] || !g.statuses["backlog"] || g.statuses["other"] {
 		t.Fatalf("statuses = %v", g.statuses)
@@ -45,7 +46,7 @@ func TestMergeWorkflowsExpandsGlobalsAndJoinsSharedStatuses(t *testing.T) {
 }
 
 func TestWorkflowEnforceable(t *testing.T) {
-	g := mergeWorkflows([]Workflow{{Name: "W", StatusIDs: []string{"a", "b"}, Transitions: []Transition{{Name: "B", ToID: "b"}}}})
+	g := mergeWorkflows([]Workflow{{Name: "W", StatusIDs: []string{"a", "b"}, Transitions: []Transition{{Name: "B", ToID: "b"}}}}, nil)
 	cases := []struct {
 		states []string
 		want   bool
@@ -65,7 +66,7 @@ func TestWorkflowEnforceable(t *testing.T) {
 			t.Errorf("states %v: enforceable = %v, want %v", c.states, got, c.want)
 		}
 	}
-	if workflowEnforceable(mergeWorkflows([]Workflow{{Name: "Empty", StatusIDs: []string{"a"}}}), []Status{{ID: "a"}}) {
+	if workflowEnforceable(mergeWorkflows([]Workflow{{Name: "Empty", StatusIDs: []string{"a"}}}, nil), []Status{{ID: "a"}}) {
 		t.Error("a workflow without moves must not be enforced")
 	}
 }
@@ -104,18 +105,20 @@ func TestWithWorkflowStatusesKeepsWholeWorkflowsInUse(t *testing.T) {
 }
 
 func TestKeptRule(t *testing.T) {
+	storyPoints := []string{"customfield_10016", "customfield_10026"}
 	cases := []struct {
 		rule, rest string
-		due        bool
+		req        requiredFields
 	}{
-		{"fieldRequired duedate", "", true},
-		{"fieldRequired duedate,customfield_10026", "fieldRequired customfield_10026", true},
-		{"fieldRequired assignee", "fieldRequired assignee", false},
-		{"restrict-issue-transition", "restrict-issue-transition", false},
+		{"fieldRequired duedate", "", requiredFields{DueDate: true}},
+		{"fieldRequired duedate,customfield_10099", "fieldRequired customfield_10099", requiredFields{DueDate: true}},
+		{"fieldRequired assignee, customfield_10026", "", requiredFields{Assignee: true, Estimate: true}},
+		{"fieldRequired assignee,duedate,customfield_10016,reporter", "fieldRequired reporter", requiredFields{DueDate: true, Assignee: true, Estimate: true}},
+		{"restrict-issue-transition", "restrict-issue-transition", requiredFields{}},
 	}
 	for _, c := range cases {
-		if due, rest := keptRule(c.rule); due != c.due || rest != c.rest {
-			t.Errorf("keptRule(%q) = %v, %q; want %v, %q", c.rule, due, rest, c.due, c.rest)
+		if req, rest := keptRule(c.rule, storyPoints); req != c.req || rest != c.rest {
+			t.Errorf("keptRule(%q) = %+v, %q; want %+v, %q", c.rule, req, rest, c.req, c.rest)
 		}
 	}
 }

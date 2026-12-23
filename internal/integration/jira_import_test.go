@@ -75,6 +75,7 @@ func TestJiraImport(t *testing.T) {
 		BaseURL:   "https://acme.atlassian.net",
 		FetchedAt: time.Now(),
 		Projects:  []string{eng, ops},
+		Fields:    jiraimport.SiteFields{StoryPoints: []string{"customfield_10026"}},
 		Users: map[string]jiraimport.User{
 			ada:    {AccountID: ada, DisplayName: "Ada Lead", Email: adaEmail, Active: true},
 			hidden: {AccountID: hidden, DisplayName: "Bo Dev", Active: true},
@@ -102,7 +103,7 @@ func TestJiraImport(t *testing.T) {
 				{Name: "Work", StatusIDs: []string{"10", "11", "12"}, Transitions: []jiraimport.Transition{
 					{Name: "Create", Initial: true, ToID: "10"},
 					{Name: "Start", ToID: "11", Rules: []string{"fieldRequired duedate"}},
-					{Name: "Finish", FromIDs: []string{"11"}, ToID: "12"},
+					{Name: "Finish", FromIDs: []string{"11"}, ToID: "12", Rules: []string{"fieldRequired assignee,customfield_10026"}},
 				}},
 				{Name: "Bugs", StatusIDs: []string{"10", "13"}, Transitions: []jiraimport.Transition{
 					{Name: "Create", Initial: true, ToID: "10"},
@@ -457,9 +458,11 @@ func TestJiraImport(t *testing.T) {
 		Configured bool `json:"configured"`
 		Enabled    bool `json:"enabled"`
 		States     []struct {
-			StateID         string `json:"state_id"`
-			IsEntry         bool   `json:"is_entry"`
-			RequiresDueDate bool   `json:"requires_due_date"`
+			StateID          string `json:"state_id"`
+			IsEntry          bool   `json:"is_entry"`
+			RequiresDueDate  bool   `json:"requires_due_date"`
+			RequiresAssignee bool   `json:"requires_assignee"`
+			RequiresEstimate bool   `json:"requires_estimate"`
 		} `json:"states"`
 		Transitions []struct {
 			From string `json:"from_state_id"`
@@ -481,14 +484,17 @@ func TestJiraImport(t *testing.T) {
 		got != "Done>In Progress,In Progress>Done,To Do>In Progress,To Do>Won't Fix" {
 		t.Fatalf("workflow = %+v, moves %s, entries %v", wf, got, entries)
 	}
-	// Jira's due date rule on Start becomes In Progress requiring a due date.
+	// Jira's due date rule on Start becomes In Progress requiring a due date; the assignee
+	// and story points rule on Finish becomes Done requiring an assignee and an estimate.
 	if r := res.Projects[0]; r.WorkflowTransitions != 4 || !r.WorkflowEnforced || len(r.WorkflowRulesNotKept) != 0 ||
-		strings.Join(r.WorkflowDueDateStates, ",") != "In Progress" {
+		strings.Join(r.WorkflowDueDateStates, ",") != "In Progress" ||
+		strings.Join(r.WorkflowAssigneeStates, ",") != "Done" || strings.Join(r.WorkflowEstimateStates, ",") != "Done" {
 		t.Fatalf("workflow result = %+v", r)
 	}
 	for _, s := range wf.States {
-		if s.RequiresDueDate != (stateName[s.StateID] == "In Progress") {
-			t.Fatalf("state %s requires due date = %v", stateName[s.StateID], s.RequiresDueDate)
+		name := stateName[s.StateID]
+		if s.RequiresDueDate != (name == "In Progress") || s.RequiresAssignee != (name == "Done") || s.RequiresEstimate != (name == "Done") {
+			t.Fatalf("state %s requires due date %v, assignee %v, estimate %v", name, s.RequiresDueDate, s.RequiresAssignee, s.RequiresEstimate)
 		}
 	}
 	admin.must(t, http.MethodPatch, fmt.Sprintf("/projects/%s/tasks/2", eng), map[string]any{"state_id": stateID["Done"]}, http.StatusUnprocessableEntity, nil)

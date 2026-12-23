@@ -42,6 +42,8 @@ type ProjectPlan struct {
 	WorkflowEnforced   bool        `json:"workflow_enforced"`
 	WorkflowRules      []string    `json:"workflow_rules_not_kept,omitempty"`
 	WorkflowDueDate    []string    `json:"workflow_due_date_states,omitempty"`
+	WorkflowAssignee   []string    `json:"workflow_assignee_states,omitempty"`
+	WorkflowEstimate   []string    `json:"workflow_estimate_states,omitempty"`
 	Cycles             int         `json:"cycles"`
 	Modules            int         `json:"modules"`
 	Labels             int         `json:"labels"`
@@ -197,7 +199,7 @@ func Plan(dir string, projects []string) (*PlanReport, error) {
 			})
 		}
 		if len(p.Workflows) > 0 {
-			g := mergeWorkflows(p.Workflows)
+			g := mergeWorkflows(p.Workflows, site.Fields.StoryPoints)
 			kept := map[string]bool{}
 			for _, s := range ordered {
 				kept[s.ID] = true
@@ -212,8 +214,15 @@ func Plan(dir string, projects []string) (*PlanReport, error) {
 			}
 			pp.WorkflowEnforced = workflowEnforceable(g, ordered)
 			for _, st := range ordered {
-				if g.dueDate[st.ID] {
+				req := g.required[st.ID]
+				if req.DueDate {
 					pp.WorkflowDueDate = append(pp.WorkflowDueDate, names[st.ID])
+				}
+				if req.Assignee {
+					pp.WorkflowAssignee = append(pp.WorkflowAssignee, names[st.ID])
+				}
+				if req.Estimate {
+					pp.WorkflowEstimate = append(pp.WorkflowEstimate, names[st.ID])
 				}
 			}
 			pp.WorkflowRules = g.rules

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -117,36 +118,53 @@ func withWorkflowStatuses(used map[string]bool, wfs []Workflow) map[string]bool 
 // project has a single workflow. A status two workflows share joins them, so the
 // merged graph allows every move Jira allows and may allow a few more.
 type workflowGraph struct {
-	statuses map[string]bool // statuses that are in some workflow
-	entries  []string        // statuses new issues start in
-	edges    [][2]string     // from, to status ids, in first-seen order
-	dueDate  map[string]bool // statuses a transition into requires a due date
-	rules    []string        // "<transition>: <rule>" for rules Bureaucat does not keep
+	statuses map[string]bool           // statuses that are in some workflow
+	entries  []string                  // statuses new issues start in
+	edges    [][2]string               // from, to status ids, in first-seen order
+	required map[string]requiredFields // fields a transition into a status requires
+	rules    []string                  // "<transition>: <rule>" for rules Bureaucat does not keep
 }
 
-// keptRule splits off the part of a rule Bureaucat keeps: a required due date becomes the
-// "requires due date" of the state the transition leads to. rest is the part left behind.
-func keptRule(rule string) (dueDate bool, rest string) {
+// requiredFields are the fields a Bureaucat state can require before a task enters it.
+type requiredFields struct {
+	DueDate, Assignee, Estimate bool
+}
+
+func (r requiredFields) any() bool { return r.DueDate || r.Assignee || r.Estimate }
+
+func (r requiredFields) or(o requiredFields) requiredFields {
+	return requiredFields{DueDate: r.DueDate || o.DueDate, Assignee: r.Assignee || o.Assignee, Estimate: r.Estimate || o.Estimate}
+}
+
+// keptRule splits off the part of a rule Bureaucat keeps: a required due date, assignee
+// or story points (one of storyPoints, the site's story point field ids) becomes a
+// requirement of the state the transition leads to. rest is the part left behind.
+func keptRule(rule string, storyPoints []string) (req requiredFields, rest string) {
 	fields, ok := strings.CutPrefix(rule, "fieldRequired ")
 	if !ok {
-		return false, rule
+		return requiredFields{}, rule
 	}
 	var others []string
 	for _, f := range strings.Split(fields, ",") {
-		if f = strings.TrimSpace(f); f == "duedate" {
-			dueDate = true
-		} else if f != "" {
+		switch f = strings.TrimSpace(f); {
+		case f == "duedate":
+			req.DueDate = true
+		case f == "assignee":
+			req.Assignee = true
+		case slices.Contains(storyPoints, f):
+			req.Estimate = true
+		case f != "":
 			others = append(others, f)
 		}
 	}
 	if len(others) == 0 {
-		return dueDate, ""
+		return req, ""
 	}
-	return dueDate, "fieldRequired " + strings.Join(others, ",")
+	return req, "fieldRequired " + strings.Join(others, ",")
 }
 
-func mergeWorkflows(wfs []Workflow) workflowGraph {
-	g := workflowGraph{statuses: map[string]bool{}, dueDate: map[string]bool{}}
+func mergeWorkflows(wfs []Workflow, storyPoints []string) workflowGraph {
+	g := workflowGraph{statuses: map[string]bool{}, required: map[string]requiredFields{}}
 	seenEntry := map[string]bool{}
 	seenEdge := map[[2]string]bool{}
 	seenRule := map[string]bool{}
@@ -175,9 +193,9 @@ func mergeWorkflows(wfs []Workflow) workflowGraph {
 				g.edges = append(g.edges, e)
 			}
 			for _, r := range t.Rules {
-				due, rest := keptRule(r)
-				if due {
-					g.dueDate[t.ToID] = true
+				req, rest := keptRule(r, storyPoints)
+				if req.any() {
+					g.required[t.ToID] = g.required[t.ToID].or(req)
 				}
 				if rest == "" {
 					continue
@@ -215,7 +233,7 @@ func (pl *projectLoad) writeWorkflow(ctx context.Context, tx pgx.Tx) error {
 	if len(pl.project.Workflows) == 0 {
 		return nil
 	}
-	g := mergeWorkflows(pl.project.Workflows)
+	g := mergeWorkflows(pl.project.Workflows, pl.site.Fields.StoryPoints)
 
 	entry := map[uuid.UUID]bool{pl.defState: true} // new tasks start in the default state
 	for _, id := range g.entries {
@@ -233,9 +251,16 @@ func (pl *projectLoad) writeWorkflow(ctx context.Context, tx pgx.Tx) error {
 		t := stateTypeFor(s)
 		x, y := workflowTypeColumn[t]*workflowColGap, rows[t]*workflowRowGap
 		rows[t]++
-		stateRows = append(stateRows, []any{st, pl.projectID, entry[st], float64(x), float64(y), g.dueDate[s.ID]})
-		if g.dueDate[s.ID] {
+		req := g.required[s.ID]
+		stateRows = append(stateRows, []any{st, pl.projectID, entry[st], float64(x), float64(y), req.DueDate, req.Assignee, req.Estimate})
+		if req.DueDate {
 			pl.res.WorkflowDueDateStates = append(pl.res.WorkflowDueDateStates, pl.stateNames[s.ID])
+		}
+		if req.Assignee {
+			pl.res.WorkflowAssigneeStates = append(pl.res.WorkflowAssigneeStates, pl.stateNames[s.ID])
+		}
+		if req.Estimate {
+			pl.res.WorkflowEstimateStates = append(pl.res.WorkflowEstimateStates, pl.stateNames[s.ID])
 		}
 	}
 
@@ -263,7 +288,7 @@ func (pl *projectLoad) writeWorkflow(ctx context.Context, tx pgx.Tx) error {
 		return err
 	}
 	if err := copyRows(ctx, tx, "workflow_states",
-		[]string{"state_id", "project_id", "is_entry", "pos_x", "pos_y", "requires_due_date"}, stateRows); err != nil {
+		[]string{"state_id", "project_id", "is_entry", "pos_x", "pos_y", "requires_due_date", "requires_assignee", "requires_estimate"}, stateRows); err != nil {
 		return fmt.Errorf("states: %w", err)
 	}
 	return copyRows(ctx, tx, "workflow_transitions",
