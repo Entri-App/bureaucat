@@ -334,8 +334,8 @@ func (q *Queries) CountTopLevelTasks(ctx context.Context) (int64, error) {
 }
 
 const countWorkflowEnforcedProjects = `-- name: CountWorkflowEnforcedProjects :one
-SELECT COUNT(*)
-FROM project_workflows w
+SELECT COUNT(DISTINCT w.project_id)
+FROM workflows w
 JOIN projects p ON p.id = w.project_id AND p.deleted_at IS NULL
 WHERE w.enabled
 `

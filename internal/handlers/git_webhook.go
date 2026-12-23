@@ -350,11 +350,14 @@ func (h *TaskHandler) gitAutoClose(ctx context.Context, taskID uuid.UUID, baseUR
 	if err != nil || locked.ID != taskID || isClosedStateType(locked.StateType) {
 		return
 	}
-	err = workflow.CheckTransition(ctx, q, task.ProjectID, taskID, locked.CreatedBy, locked.StateID, target, uuid.Nil)
+	wf, err := workflow.Default(ctx, q, task.ProjectID)
+	if err == nil {
+		err = workflow.CheckTransition(ctx, q, wf, taskID, locked.CreatedBy, locked.StateID, target, uuid.Nil)
+	}
 	if err == nil {
 		var has workflow.TaskFields
 		if has, err = workflow.CurrentTaskFields(ctx, q, taskID); err == nil {
-			err = workflow.CheckRequiredFields(ctx, q, task.ProjectID, target, has)
+			err = workflow.CheckRequiredFields(ctx, q, wf, target, has)
 		}
 	}
 	if err != nil {
@@ -382,8 +385,8 @@ func (h *TaskHandler) gitAutoClose(ctx context.Context, taskID uuid.UUID, baseUR
 		return
 	}
 	feed.Notify()
-	h.applyWorkflowOnEnter(ctx, baseURL, task.ProjectID, project.ProjectKey, taskID, int(task.TaskNumber), task.Title, target, uuid.Nil)
-	h.applyWorkflowAutoAdvance(ctx, baseURL, task.ProjectID, project.ProjectKey, taskID, int(task.TaskNumber), task.Title, target, uuid.Nil)
+	h.applyWorkflowOnEnter(ctx, baseURL, wf, project.ProjectKey, taskID, int(task.TaskNumber), task.Title, target, uuid.Nil)
+	h.applyWorkflowAutoAdvance(ctx, baseURL, wf, task.ProjectID, project.ProjectKey, taskID, int(task.TaskNumber), task.Title, target, uuid.Nil)
 }
 
 func autoCloseWorkflowMessage(err error, from, to string) string {

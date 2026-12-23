@@ -234,6 +234,7 @@ func (pl *projectLoad) writeWorkflow(ctx context.Context, tx pgx.Tx) error {
 		return nil
 	}
 	g := mergeWorkflows(pl.project.Workflows, pl.site.Fields.StoryPoints)
+	workflowID := uuid.New() // the project's default workflow
 
 	entry := map[uuid.UUID]bool{pl.defState: true} // new tasks start in the default state
 	for _, id := range g.entries {
@@ -252,7 +253,7 @@ func (pl *projectLoad) writeWorkflow(ctx context.Context, tx pgx.Tx) error {
 		x, y := workflowTypeColumn[t]*workflowColGap, rows[t]*workflowRowGap
 		rows[t]++
 		req := g.required[s.ID]
-		stateRows = append(stateRows, []any{st, pl.projectID, entry[st], float64(x), float64(y), req.DueDate, req.Assignee, req.Estimate})
+		stateRows = append(stateRows, []any{workflowID, st, pl.projectID, entry[st], float64(x), float64(y), req.DueDate, req.Assignee, req.Estimate})
 		if req.DueDate {
 			pl.res.WorkflowDueDateStates = append(pl.res.WorkflowDueDateStates, pl.stateNames[s.ID])
 		}
@@ -270,7 +271,7 @@ func (pl *projectLoad) writeWorkflow(ctx context.Context, tx pgx.Tx) error {
 		to, ok2 := pl.states[e[1]]
 		// A status that got no state (an unused issue type's) takes its moves with it.
 		if ok1 && ok2 && from != to {
-			edgeRows = append(edgeRows, []any{uuid.New(), pl.projectID, from, to})
+			edgeRows = append(edgeRows, []any{uuid.New(), workflowID, pl.projectID, from, to})
 		}
 	}
 
@@ -283,14 +284,14 @@ func (pl *projectLoad) writeWorkflow(ctx context.Context, tx pgx.Tx) error {
 	}
 
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO project_workflows (project_id, enabled, updated_at) VALUES ($1, $2, $3)`,
-		pl.projectID, enabled, pl.now); err != nil {
+		`INSERT INTO workflows (id, project_id, name, is_default, enabled, created_at, updated_at) VALUES ($1, $2, 'Default', TRUE, $3, $4, $4)`,
+		workflowID, pl.projectID, enabled, pl.now); err != nil {
 		return err
 	}
 	if err := copyRows(ctx, tx, "workflow_states",
-		[]string{"state_id", "project_id", "is_entry", "pos_x", "pos_y", "requires_due_date", "requires_assignee", "requires_estimate"}, stateRows); err != nil {
+		[]string{"workflow_id", "state_id", "project_id", "is_entry", "pos_x", "pos_y", "requires_due_date", "requires_assignee", "requires_estimate"}, stateRows); err != nil {
 		return fmt.Errorf("states: %w", err)
 	}
 	return copyRows(ctx, tx, "workflow_transitions",
-		[]string{"id", "project_id", "from_state_id", "to_state_id"}, edgeRows)
+		[]string{"id", "workflow_id", "project_id", "from_state_id", "to_state_id"}, edgeRows)
 }

@@ -1,13 +1,12 @@
 package handlers
 
 import (
-	"errors"
+	"context"
 	"log"
 	"net/http"
 	"slices"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/labstack/echo/v5"
 
 	"bureaucat/internal/activity"
@@ -76,35 +75,35 @@ func (h *TaskHandler) GetWorkflow(c *echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "invalid project ID in context")
 	}
-	resp, err := h.loadWorkflow(c, projectID)
+	ctx := c.Request().Context()
+	wf, err := workflow.Default(ctx, h.store, projectID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
+	}
+	resp, err := h.loadWorkflowByID(ctx, wf)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
 	}
 	return c.JSON(http.StatusOK, resp)
 }
 
-func (h *TaskHandler) loadWorkflow(c *echo.Context, projectID uuid.UUID) (WorkflowResponse, error) {
-	ctx := c.Request().Context()
+// loadWorkflowByID reads wf's graph. The zero Workflow reads as not configured.
+func (h *TaskHandler) loadWorkflowByID(ctx context.Context, wf workflow.Workflow) (WorkflowResponse, error) {
 	resp := WorkflowResponse{
 		States:      []WorkflowStateConfig{},
 		Transitions: []WorkflowTransitionConfig{},
 	}
-
-	wf, err := h.store.GetProjectWorkflow(ctx, projectID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if wf.ID == uuid.Nil {
 		return resp, nil
-	}
-	if err != nil {
-		return resp, err
 	}
 	resp.Configured = true
 	resp.Enabled = wf.Enabled
 
-	states, err := h.store.ListWorkflowStates(ctx, projectID)
+	states, err := h.store.ListWorkflowStates(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
-	actions, err := h.store.ListWorkflowStateActions(ctx, projectID)
+	actions, err := h.store.ListWorkflowStateActions(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
@@ -129,15 +128,15 @@ func (h *TaskHandler) loadWorkflow(c *echo.Context, projectID uuid.UUID) (Workfl
 		}
 	}
 
-	transitions, err := h.store.ListWorkflowTransitions(ctx, projectID)
+	transitions, err := h.store.ListWorkflowTransitions(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
-	movers, err := h.store.ListWorkflowTransitionMovers(ctx, projectID)
+	movers, err := h.store.ListWorkflowTransitionMovers(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
-	requirements, err := h.store.ListWorkflowTransitionRequirements(ctx, projectID)
+	requirements, err := h.store.ListWorkflowTransitionRequirements(ctx, wf.ID)
 	if err != nil {
 		return resp, err
 	}
@@ -247,15 +246,24 @@ func (h *TaskHandler) SaveWorkflow(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
 	}
 	defer tx.Rollback(ctx)
-	if err := saveWorkflowTx(c, store.New(tx), projectID, req); err != nil {
+	q := store.New(tx)
+	workflowID, err := q.UpsertDefaultWorkflow(ctx, projectID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
+	}
+	if err := saveWorkflowTx(c, q, projectID, workflowID, req); err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to save workflow")
 	}
-	h.catchUpAutoTransitions(c, projectID)
+	wf, err := workflow.Default(ctx, h.store, projectID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
+	}
+	h.catchUpAutoTransitions(c, projectID, wf)
 
-	resp, err := h.loadWorkflow(c, projectID)
+	resp, err := h.loadWorkflowByID(ctx, wf)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
 	}
@@ -291,20 +299,18 @@ func validateAutoTransitions(transitions []WorkflowTransitionConfig, inWorkflow 
 	return ""
 }
 
-func saveWorkflowTx(c *echo.Context, q *store.Queries, projectID uuid.UUID, req SaveWorkflowRequest) error {
+// saveWorkflowTx replaces the graph of workflow workflowID, which belongs to projectID.
+func saveWorkflowTx(c *echo.Context, q *store.Queries, projectID, workflowID uuid.UUID, req SaveWorkflowRequest) error {
 	ctx := c.Request().Context()
-	if err := q.UpsertProjectWorkflow(ctx, projectID); err != nil {
+	if err := q.DeleteWorkflowTransitions(ctx, workflowID); err != nil {
 		return err
 	}
-	if err := q.DeleteWorkflowTransitions(ctx, projectID); err != nil {
-		return err
-	}
-	if err := q.DeleteWorkflowStates(ctx, projectID); err != nil {
+	if err := q.DeleteWorkflowStates(ctx, workflowID); err != nil {
 		return err
 	}
 	for _, s := range req.States {
 		if err := q.CreateWorkflowState(ctx, store.CreateWorkflowStateParams{
-			StateID: s.StateID, ProjectID: projectID, IsEntry: s.IsEntry, PosX: s.PosX, PosY: s.PosY,
+			WorkflowID: workflowID, StateID: s.StateID, ProjectID: projectID, IsEntry: s.IsEntry, PosX: s.PosX, PosY: s.PosY,
 			RequiresDueDate: s.RequiresDueDate, RequiresAssignee: s.RequiresAssignee, RequiresEstimate: s.RequiresEstimate,
 		}); err != nil {
 			return err
@@ -314,7 +320,7 @@ func saveWorkflowTx(c *echo.Context, q *store.Queries, projectID uuid.UUID, req 
 			workflow.ActionRemoveAssignee: s.RemoveAssignees,
 		} {
 			for _, id := range ids {
-				if err := q.AddWorkflowStateAction(ctx, store.AddWorkflowStateActionParams{StateID: s.StateID, Action: action, UserID: id}); err != nil {
+				if err := q.AddWorkflowStateAction(ctx, store.AddWorkflowStateActionParams{WorkflowID: workflowID, StateID: s.StateID, Action: action, UserID: id}); err != nil {
 					return err
 				}
 			}
@@ -322,7 +328,7 @@ func saveWorkflowTx(c *echo.Context, q *store.Queries, projectID uuid.UUID, req 
 	}
 	for _, t := range req.Transitions {
 		id, err := q.CreateWorkflowTransition(ctx, store.CreateWorkflowTransitionParams{
-			ProjectID: projectID, FromStateID: t.FromStateID, ToStateID: t.ToStateID,
+			WorkflowID: workflowID, ProjectID: projectID, FromStateID: t.FromStateID, ToStateID: t.ToStateID,
 			AllowAssignees: t.AllowAssignees, AllowCreator: t.AllowCreator, IsAuto: t.IsAuto,
 		})
 		if err != nil {
@@ -364,19 +370,28 @@ func (h *TaskHandler) SetWorkflowEnabled(c *echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid request body")
 	}
-	rows, err := h.store.SetProjectWorkflowEnabled(c.Request().Context(), store.SetProjectWorkflowEnabledParams{
-		ProjectID: projectID, Enabled: req.Enabled,
-	})
+	ctx := c.Request().Context()
+	wf, err := workflow.Default(ctx, h.store, projectID)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to update workflow")
+	}
+	var rows int64
+	if wf.ID != uuid.Nil {
+		rows, err = h.store.SetWorkflowEnabled(ctx, store.SetWorkflowEnabledParams{ID: wf.ID, Enabled: req.Enabled})
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to update workflow")
+		}
 	}
 	if rows == 0 && req.Enabled {
 		return echo.NewHTTPError(http.StatusBadRequest, "save a workflow before enabling it")
 	}
-	if req.Enabled {
-		h.catchUpAutoTransitions(c, projectID)
+	if rows > 0 {
+		wf.Enabled = req.Enabled
 	}
-	resp, err := h.loadWorkflow(c, projectID)
+	if req.Enabled {
+		h.catchUpAutoTransitions(c, projectID, wf)
+	}
+	resp, err := h.loadWorkflowByID(ctx, wf)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load workflow")
 	}
@@ -384,20 +399,23 @@ func (h *TaskHandler) SetWorkflowEnabled(c *echo.Context) error {
 }
 
 // catchUpAutoTransitions advances tasks already parked in a state whose automatic
-// transition is now satisfied (e.g. the edge was added after they arrived), silently.
-func (h *TaskHandler) catchUpAutoTransitions(c *echo.Context, projectID uuid.UUID) {
+// transition in wf is now satisfied (e.g. the edge was added after they arrived), silently.
+func (h *TaskHandler) catchUpAutoTransitions(c *echo.Context, projectID uuid.UUID, wf workflow.Workflow) {
+	if wf.ID == uuid.Nil {
+		return
+	}
 	actorID, err := uuid.Parse(c.Request().Header.Get(auth.HeaderUserID))
 	if err != nil {
 		return
 	}
 	ctx := activity.WithoutNotifications(c.Request().Context())
-	tasks, err := h.store.ListTasksInAutoTransitionStates(ctx, projectID)
+	tasks, err := h.store.ListTasksInAutoTransitionStates(ctx, wf.ID)
 	if err != nil {
-		log.Printf("workflow: failed to list tasks for auto transitions in project %s: %v", projectID, err)
+		log.Printf("workflow: failed to list tasks for auto transitions in workflow %s: %v", wf.ID, err)
 		return
 	}
 	projectKey := c.Request().Header.Get(auth.HeaderProjectKey)
 	for _, t := range tasks {
-		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, projectKey, t.ID, int(t.TaskNumber), t.Title, t.StateID, actorID)
+		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), wf, projectID, projectKey, t.ID, int(t.TaskNumber), t.Title, t.StateID, actorID)
 	}
 }

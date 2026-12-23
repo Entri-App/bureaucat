@@ -73,7 +73,7 @@ WHERE t.deleted_at IS NULL AND t.parent_task_id IS NULL
   AND EXISTS (SELECT 1 FROM tasks c WHERE c.parent_task_id = t.id AND c.deleted_at IS NULL)
   AND EXISTS (SELECT 1 FROM task_blockers b WHERE b.task_id = t.id)
   AND EXISTS (SELECT 1 FROM task_blockers b WHERE b.blocker_task_id = t.id)
-  AND EXISTS (SELECT 1 FROM project_workflows w WHERE w.project_id = p.id)
+  AND EXISTS (SELECT 1 FROM workflows w WHERE w.project_id = p.id)
   AND EXISTS (SELECT 1 FROM project_members m JOIN users u ON u.id = m.user_id
               WHERE m.project_id = p.id AND m.role = 'admin' AND u.email = 'demo@example.com')
 LIMIT 5;

@@ -5,8 +5,8 @@ SELECT COUNT(*) FROM workspaces WHERE deleted_at IS NULL;
 SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL;
 
 -- name: CountWorkflowEnforcedProjects :one
-SELECT COUNT(*)
-FROM project_workflows w
+SELECT COUNT(DISTINCT w.project_id)
+FROM workflows w
 JOIN projects p ON p.id = w.project_id AND p.deleted_at IS NULL
 WHERE w.enabled;
 

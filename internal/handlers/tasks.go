@@ -618,11 +618,15 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 	if st, err := h.store.GetProjectStateByID(ctx, stateID); err != nil || st.ProjectID != projectID {
 		return echo.NewHTTPError(http.StatusBadRequest, "state does not belong to this project")
 	}
-	if err := workflow.CheckEntry(ctx, h.store, projectID, stateID); err != nil {
+	wf, err := workflow.Default(ctx, h.store, projectID)
+	if err != nil {
+		return workflowHTTPError(err)
+	}
+	if err := workflow.CheckEntry(ctx, h.store, wf, stateID); err != nil {
 		return workflowHTTPError(err)
 	}
 	has := workflow.TaskFields{DueDate: req.DueDate != nil, Assignee: len(req.Assignees) > 0, Estimate: req.Estimate != nil}
-	if err := workflow.CheckRequiredFields(ctx, h.store, projectID, stateID, has); err != nil {
+	if err := workflow.CheckRequiredFields(ctx, h.store, wf, stateID, has); err != nil {
 		return workflowHTTPError(err)
 	}
 
@@ -785,7 +789,7 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		}
 	}
 
-	h.applyWorkflowOnEnter(ctx, requestBaseURL(c), projectID, projectKey, task.ID, int(task.TaskNumber), task.Title, stateID, userID)
+	h.applyWorkflowOnEnter(ctx, requestBaseURL(c), wf, projectKey, task.ID, int(task.TaskNumber), task.Title, stateID, userID)
 
 	// Send notifications for assignees and mentions
 	if h.notificationService != nil {
@@ -1040,6 +1044,8 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	}
 
 	var stateID pgtype.UUID
+	// The workflow is read only when the state may change; it stays zero otherwise.
+	var wf workflow.Workflow
 	if req.StateID != nil {
 		id, err := uuid.Parse(*req.StateID)
 		if err != nil {
@@ -1049,7 +1055,10 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		if st, err := q.GetProjectStateByID(ctx, id); err != nil || st.ProjectID != projectID {
 			return echo.NewHTTPError(http.StatusBadRequest, "state does not belong to this project")
 		}
-		if err := workflow.CheckTransition(ctx, q, projectID, oldTask.ID, oldTask.CreatedBy, oldTask.StateID, id, userID); err != nil {
+		if wf, err = workflow.Default(ctx, q, projectID); err != nil {
+			return workflowHTTPError(err)
+		}
+		if err := workflow.CheckTransition(ctx, q, wf, oldTask.ID, oldTask.CreatedBy, oldTask.StateID, id, userID); err != nil {
 			return workflowHTTPError(err)
 		}
 	}
@@ -1085,7 +1094,7 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		if req.Estimate.Set {
 			has.Estimate = req.Estimate.Value != nil
 		}
-		if err := workflow.CheckRequiredFields(ctx, q, projectID, stateID.Bytes, has); err != nil {
+		if err := workflow.CheckRequiredFields(ctx, q, wf, stateID.Bytes, has); err != nil {
 			return workflowHTTPError(err)
 		}
 	}
@@ -1215,8 +1224,8 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	feed.Notify()
 
 	if stateChanged {
-		h.applyWorkflowOnEnter(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
-		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
+		h.applyWorkflowOnEnter(ctx, requestBaseURL(c), wf, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
+		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), wf, projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
 	}
 
 	notifyMentions(ctx, h.notificationService, h.store, mentioned, userID, projectKey, taskNum, task.Title, requestBaseURL(c))
@@ -2225,14 +2234,13 @@ func pickEntryState(states []store.ProjectState, entry map[uuid.UUID]bool) (stor
 	return store.ProjectState{}, false
 }
 
-// destEntryState returns the state moved tasks must land in when dest enforces
-// a workflow, or nil when it does not.
-func destEntryState(ctx context.Context, q store.Querier, projectID uuid.UUID) (*store.ProjectState, error) {
-	on, err := workflow.Enabled(ctx, q, projectID)
-	if err != nil || !on {
-		return nil, err
+// destEntryState returns the state moved tasks must land in when wf, the workflow
+// of the destination project projectID, is enforced, or nil when it is not.
+func destEntryState(ctx context.Context, q store.Querier, projectID uuid.UUID, wf workflow.Workflow) (*store.ProjectState, error) {
+	if wf.ID == uuid.Nil || !wf.Enabled {
+		return nil, nil
 	}
-	wfStates, err := q.ListWorkflowStates(ctx, projectID)
+	wfStates, err := q.ListWorkflowStates(ctx, wf.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -2309,7 +2317,11 @@ func (h *TaskHandler) moveTaskTx(ctx context.Context, task store.GetTaskByProjec
 		return 0, err
 	}
 
-	entry, err := destEntryState(ctx, q, dest.ID)
+	wf, err := workflow.Default(ctx, q, dest.ID)
+	if err != nil {
+		return 0, err
+	}
+	entry, err := destEntryState(ctx, q, dest.ID, wf)
 	if err != nil {
 		return 0, err
 	}
@@ -2366,8 +2378,8 @@ func (h *TaskHandler) moveTaskTx(ctx context.Context, task store.GetTaskByProjec
 	feed.Notify()
 
 	for _, m := range entered {
-		h.applyWorkflowOnEnter(ctx, baseURL, dest.ID, dest.ProjectKey, m.row.ID, int(m.row.TaskNumber), m.row.Title, m.row.StateID, actorID)
-		h.applyWorkflowAutoAdvance(ctx, baseURL, dest.ID, dest.ProjectKey, m.row.ID, int(m.row.TaskNumber), m.row.Title, m.row.StateID, actorID)
+		h.applyWorkflowOnEnter(ctx, baseURL, wf, dest.ProjectKey, m.row.ID, int(m.row.TaskNumber), m.row.Title, m.row.StateID, actorID)
+		h.applyWorkflowAutoAdvance(ctx, baseURL, wf, dest.ID, dest.ProjectKey, m.row.ID, int(m.row.TaskNumber), m.row.Title, m.row.StateID, actorID)
 	}
 
 	return newNumber, nil
@@ -2828,15 +2840,15 @@ func (h *TaskHandler) notifyAssigned(ctx context.Context, baseURL string, actorI
 	})
 }
 
-// applyWorkflowOnEnter runs the state's workflow actions (best-effort). They are
+// applyWorkflowOnEnter runs the state's actions in wf (best-effort). They are
 // logged with via=workflow; actorID stays as the user whose move triggered them.
-func (h *TaskHandler) applyWorkflowOnEnter(ctx context.Context, baseURL string, projectID uuid.UUID, projectKey string, taskID uuid.UUID, taskNum int, title string, stateID, actorID uuid.UUID) {
+func (h *TaskHandler) applyWorkflowOnEnter(ctx context.Context, baseURL string, wf workflow.Workflow, projectKey string, taskID uuid.UUID, taskNum int, title string, stateID, actorID uuid.UUID) {
 	ctx = auth.WithVia(ctx, auth.ViaWorkflow)
 	var added []uuid.UUID
 	err := inActivityTx(ctx, h.pool, h.activityService, func(q *store.Queries, feed *activity.Feed) error {
 		var removed []uuid.UUID
 		var err error
-		added, removed, err = workflow.ApplyOnEnter(ctx, q, projectID, taskID, stateID, actorID)
+		added, removed, err = workflow.ApplyOnEnter(ctx, q, wf, taskID, stateID, actorID)
 		if err != nil {
 			return err
 		}
@@ -2879,10 +2891,10 @@ func (h *TaskHandler) applyWorkflowOnEnter(ctx context.Context, baseURL string, 
 	}
 }
 
-// applyWorkflowAutoAdvance follows stateID's automatic transition (best-effort).
+// applyWorkflowAutoAdvance follows stateID's automatic transition in wf (best-effort).
 // The target's own automatic transition is not followed, so it moves one hop at most.
-func (h *TaskHandler) applyWorkflowAutoAdvance(ctx context.Context, baseURL string, projectID uuid.UUID, projectKey string, taskID uuid.UUID, taskNum int, title string, stateID, actorID uuid.UUID) {
-	to, ok, err := workflow.AutoAdvance(ctx, h.store, projectID, taskID, stateID)
+func (h *TaskHandler) applyWorkflowAutoAdvance(ctx context.Context, baseURL string, wf workflow.Workflow, projectID uuid.UUID, projectKey string, taskID uuid.UUID, taskNum int, title string, stateID, actorID uuid.UUID) {
+	to, ok, err := workflow.AutoAdvance(ctx, h.store, wf, taskID, stateID)
 	if err != nil || !ok {
 		return
 	}
@@ -2905,7 +2917,7 @@ func (h *TaskHandler) applyWorkflowAutoAdvance(ctx context.Context, baseURL stri
 		log.Printf("workflow: failed to auto-advance task %s: %v", taskID, err)
 		return
 	}
-	h.applyWorkflowOnEnter(ctx, baseURL, projectID, projectKey, taskID, taskNum, title, to, actorID)
+	h.applyWorkflowOnEnter(ctx, baseURL, wf, projectKey, taskID, taskNum, title, to, actorID)
 }
 
 func workflowHTTPError(err error) error {
