@@ -140,7 +140,7 @@ async function confirm() {
         <DialogTitle>Pick a start state</DialogTitle>
         <DialogDescription>
           <template v-if="pendingWorkflow">
-            {{ pendingTypeName }} tasks follow the "{{ pendingWorkflow.name }}" workflow, which doesn't use
+            {{ pendingTypeName }} tasks follow the "{{ pendingWorkflow.name }}" workflow, which can't keep
             the state {{ task.state_name }}. Choose where this task starts in it.
           </template>
           <template v-else-if="loadError">Couldn't load the workflow for {{ pendingTypeName }}.</template>

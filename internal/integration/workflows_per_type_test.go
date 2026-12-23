@@ -664,7 +664,7 @@ func TestChangingTypeNeedsAStateOfTheNewWorkflow(t *testing.T) {
 		http.StatusUnprocessableEntity, `the \"Bug\" workflow does not use the state \"Review\"; pick one of its start states`)
 	// Done is in it, but is not a start state.
 	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": f.bugType.ID, "state_id": f.s["Done"], "due_date": time.Now().Add(72 * time.Hour)},
-		http.StatusUnprocessableEntity, `the \"Bug\" workflow does not use the state \"Done\"; pick one of its start states`)
+		http.StatusUnprocessableEntity, `\"Done\" is not a start state of the \"Bug\" workflow; pick one of its start states`)
 	if got := getTypedTask(t, env.admin, f.p, story.TaskNumber); got.TaskType == nil || got.TaskType.ID != f.storyType.ID {
 		t.Fatalf("refused type change still applied: %+v", got.TaskType)
 	}
@@ -804,4 +804,51 @@ func TestCreateTaskChecksTypesEntryState(t *testing.T) {
 	// Untyped tasks follow the unconfigured default, so anything goes.
 	f.newTask(t, nil, "Review")
 	f.newTask(t, &f.bugType, "Todo")
+}
+
+func TestCreateTypedTaskWithoutStateUsesEntryState(t *testing.T) {
+	t.Parallel()
+	// The Bug workflow starts only in Review, not in the project default (Todo).
+	f := newTypedFixture(t, nil, func(s map[string]uuid.UUID) map[string]any {
+		return map[string]any{
+			"states": []map[string]any{
+				{"state_id": s["Review"], "is_entry": true},
+				{"state_id": s["Done"]},
+			},
+			"transitions": []map[string]any{
+				{"from_state_id": s["Review"], "to_state_id": s["Done"]},
+			},
+		}
+	})
+	typed := env.admin.createTask(t, f.p, map[string]any{"title": "x", "task_type_id": f.bugType.ID.String()})
+	f.expectState(t, typed.TaskNumber, "Review")
+	untyped := env.admin.createTask(t, f.p, map[string]any{"title": "y"})
+	f.expectState(t, untyped.TaskNumber, "Backlog")
+}
+
+func TestTypeChangeCannotBypassStartStates(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	story := f.newTask(t, &f.storyType, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	// Clear the type (the default workflow is unenforced), move freely, set the type back.
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": nil}, http.StatusOK)
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Done"]}, http.StatusOK)
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": f.storyType.ID},
+		http.StatusUnprocessableEntity, `\"Done\" is not a start state of the \"Story\" workflow; pick one of its start states`)
+	f.expectState(t, story.TaskNumber, "Done")
+	// A start state in the same PATCH is fine.
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": f.storyType.ID, "state_id": f.s["Todo"]}, http.StatusOK)
+}
+
+func TestTypeChangeWithinSameWorkflowKeepsState(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	var second taskTypeBody
+	env.admin.must(t, http.MethodPost, f.p.path("/task-types"), map[string]any{"name": "Epic"}, http.StatusCreated, &second)
+	env.admin.must(t, http.MethodPatch, f.p.path("/task-types/%s", second.ID), map[string]any{"workflow_id": f.story}, http.StatusOK, nil)
+	story := f.newTask(t, &f.storyType, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": second.ID}, http.StatusOK)
+	f.expectState(t, story.TaskNumber, "Review")
 }

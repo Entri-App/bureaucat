@@ -621,16 +621,9 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		if err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, "invalid state_id")
 		}
-	} else {
-		// Use default state
-		defaultState, err := h.store.GetDefaultProjectState(ctx, projectID)
-		if err != nil {
-			return echo.NewHTTPError(http.StatusInternalServerError, "failed to get default state")
+		if st, err := h.store.GetProjectStateByID(ctx, stateID); err != nil || st.ProjectID != projectID {
+			return echo.NewHTTPError(http.StatusBadRequest, "state does not belong to this project")
 		}
-		stateID = defaultState.ID
-	}
-	if st, err := h.store.GetProjectStateByID(ctx, stateID); err != nil || st.ProjectID != projectID {
-		return echo.NewHTTPError(http.StatusBadRequest, "state does not belong to this project")
 	}
 	var taskTypeID pgtype.UUID
 	if req.TaskTypeID != nil {
@@ -647,6 +640,25 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 	wf, err := workflow.ForType(ctx, h.store, projectID, uuid.NullUUID{UUID: taskTypeID.Bytes, Valid: taskTypeID.Valid})
 	if err != nil {
 		return workflowHTTPError(err)
+	}
+	if req.StateID == nil {
+		// No state picked: an enforced workflow starts the task in its entry state,
+		// as a move does; otherwise the project's default state.
+		entry, err := destEntryState(ctx, h.store, projectID, wf)
+		var wfErr *workflow.Error
+		if err != nil && !errors.As(err, &wfErr) {
+			return workflowHTTPError(err)
+		}
+		// A workflow with no start state falls through: CheckEntry refuses the default.
+		if entry != nil {
+			stateID = entry.ID
+		} else {
+			defaultState, err := h.store.GetDefaultProjectState(ctx, projectID)
+			if err != nil {
+				return echo.NewHTTPError(http.StatusInternalServerError, "failed to get default state")
+			}
+			stateID = defaultState.ID
+		}
 	}
 	if err := workflow.CheckEntry(ctx, h.store, wf, stateID); err != nil {
 		return workflowHTTPError(err)
@@ -1131,8 +1143,15 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		if wf, err = workflow.ForType(ctx, q, projectID, typeID); err != nil {
 			return workflowHTTPError(err)
 		}
-		if err := workflow.CheckTypeChange(ctx, q, wf, newStateID, stateID.Valid); err != nil {
+		// Staying in the same workflow keeps the state as it is.
+		oldWf, err := workflow.ForTask(ctx, q, oldTask.ID)
+		if err != nil {
 			return workflowHTTPError(err)
+		}
+		if oldWf.ID == uuid.Nil || oldWf.ID != wf.ID {
+			if err := workflow.CheckTypeChange(ctx, q, wf, newStateID); err != nil {
+				return workflowHTTPError(err)
+			}
 		}
 	case stateID.Valid:
 		if wf, err = workflow.ForTask(ctx, q, oldTask.ID); err != nil {
