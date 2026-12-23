@@ -60,7 +60,7 @@ function defaultPositions(): Record<string, { x: number; y: number }> {
 }
 
 function blankState(id: string, pos: { x: number; y: number }, isEntry: boolean): WorkflowStateConfig {
-  return { state_id: id, is_entry: isEntry, pos_x: pos.x, pos_y: pos.y, add_assignees: [], remove_assignees: [], requires_due_date: false };
+  return { state_id: id, is_entry: isEntry, pos_x: pos.x, pos_y: pos.y, add_assignees: [], remove_assignees: [], requires_due_date: false, requires_assignee: false, requires_estimate: false };
 }
 
 function openTransition(from: string, to: string): WorkflowTransitionConfig {

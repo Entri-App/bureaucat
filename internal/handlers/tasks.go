@@ -620,7 +620,8 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 	if err := workflow.CheckEntry(ctx, h.store, projectID, stateID); err != nil {
 		return workflowHTTPError(err)
 	}
-	if err := workflow.CheckRequiredFields(ctx, h.store, projectID, stateID, req.DueDate != nil); err != nil {
+	has := workflow.TaskFields{DueDate: req.DueDate != nil, Assignee: len(req.Assignees) > 0, Estimate: req.Estimate != nil}
+	if err := workflow.CheckRequiredFields(ctx, h.store, projectID, stateID, has); err != nil {
 		return workflowHTTPError(err)
 	}
 
@@ -1054,7 +1055,16 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, "due date cannot be before start date")
 	}
 	if stateID.Valid && uuid.UUID(stateID.Bytes) != oldTask.StateID {
-		if err := workflow.CheckRequiredFields(ctx, q, projectID, stateID.Bytes, effectiveDue != nil); err != nil {
+		// Check the task as it will be: this request may set the due date or estimate too.
+		has, err := workflow.CurrentTaskFields(ctx, q, oldTask.ID)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to update task")
+		}
+		has.DueDate = effectiveDue != nil
+		if req.Estimate.Set {
+			has.Estimate = req.Estimate.Value != nil
+		}
+		if err := workflow.CheckRequiredFields(ctx, q, projectID, stateID.Bytes, has); err != nil {
 			return workflowHTTPError(err)
 		}
 	}

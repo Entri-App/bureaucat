@@ -836,12 +836,14 @@ type WebhookProject struct {
 }
 
 type WorkflowState struct {
-	StateID         uuid.UUID `json:"state_id"`
-	ProjectID       uuid.UUID `json:"project_id"`
-	IsEntry         bool      `json:"is_entry"`
-	PosX            float64   `json:"pos_x"`
-	PosY            float64   `json:"pos_y"`
-	RequiresDueDate bool      `json:"requires_due_date"`
+	StateID          uuid.UUID `json:"state_id"`
+	ProjectID        uuid.UUID `json:"project_id"`
+	IsEntry          bool      `json:"is_entry"`
+	PosX             float64   `json:"pos_x"`
+	PosY             float64   `json:"pos_y"`
+	RequiresDueDate  bool      `json:"requires_due_date"`
+	RequiresAssignee bool      `json:"requires_assignee"`
+	RequiresEstimate bool      `json:"requires_estimate"`
 }
 
 type WorkflowStateAction struct {
