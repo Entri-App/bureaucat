@@ -31,6 +31,15 @@ type SiteFields struct {
 	StoryPoints []string `json:"story_points,omitempty"`
 	StartDate   string   `json:"start_date,omitempty"`
 	Sprint      string   `json:"sprint,omitempty"`
+	// Other are the remaining custom fields that hold team data. Bureaucat has no custom
+	// fields, so their values are listed on the task (see Issue.Fields).
+	Other []FieldDef `json:"other,omitempty"`
+}
+
+// FieldDef is a Jira custom field the importer copies onto tasks as text.
+type FieldDef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // User is a Jira account. Email is empty when the account hides it.
@@ -158,6 +167,15 @@ type Issue struct {
 	Comments        []Comment    `json:"comments,omitempty"`
 	Attachments     []Attachment `json:"attachments,omitempty"`
 	History         []Change     `json:"history,omitempty"` // oldest first
+	Fields          []FieldValue `json:"fields,omitempty"`  // values of fields Bureaucat has no column for
+}
+
+// FieldValue is one field value shown on the task. UserIDs are set for people
+// fields, so those people can also follow the task (or be assigned, for Other Assignees).
+type FieldValue struct {
+	Name    string   `json:"name"`
+	Text    string   `json:"text"`
+	UserIDs []string `json:"user_ids,omitempty"`
 }
 
 // IssueLink is an outward or inward link to another issue, seen from this issue.

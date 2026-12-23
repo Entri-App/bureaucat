@@ -77,7 +77,8 @@ func Fetch(ctx context.Context, c *Client, opts FetchOptions) (*Site, error) {
 	if site.Fields, err = discoverFields(ctx, c); err != nil {
 		return nil, fmt.Errorf("reading Jira fields: %w", err)
 	}
-	opts.logf("fields: story points %v, start date %q, sprint %q", site.Fields.StoryPoints, site.Fields.StartDate, site.Fields.Sprint)
+	opts.logf("fields: story points %v, start date %q, sprint %q, %d other custom fields",
+		site.Fields.StoryPoints, site.Fields.StartDate, site.Fields.Sprint, len(site.Fields.Other))
 
 	projects, err := listProjects(ctx, c, opts.Projects)
 	if err != nil {
@@ -126,6 +127,7 @@ func discoverFields(ctx context.Context, c *Client) (SiteFields, error) {
 		}
 	}
 	sort.Strings(out.StoryPoints)
+	out.Other = otherFieldDefs(fields, out)
 	return out, nil
 }
 
@@ -428,6 +430,12 @@ func (f *projectFetcher) searchFields() []string {
 	}
 	if f.site.Fields.Sprint != "" {
 		fields = append(fields, f.site.Fields.Sprint)
+	}
+	for _, def := range systemExtraFields {
+		fields = append(fields, def.ID)
+	}
+	for _, def := range f.site.Fields.Other {
+		fields = append(fields, def.ID)
 	}
 	return fields
 }

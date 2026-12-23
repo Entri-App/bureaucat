@@ -83,6 +83,10 @@ type ProjectResult struct {
 	WorkflowRulesNotKept []string `json:"workflow_rules_not_kept,omitempty"`
 	// WorkflowDueDateStates are the states that, as in Jira, need a due date to enter.
 	WorkflowDueDateStates []string `json:"workflow_due_date_states,omitempty"`
+	// Views are the shared views made from boards that narrow the project;
+	// BoardsNotKept are the boards no view could be made from, with the reason.
+	Views         []string `json:"views,omitempty"`
+	BoardsNotKept []string `json:"boards_not_kept,omitempty"`
 }
 
 type loader struct {
@@ -239,6 +243,9 @@ func referencedUsers(dir string, keys []string) (map[string]bool, error) {
 		err = readIssues(dir, key, func(is *Issue) error {
 			add(is.ReporterID, is.CreatorID, is.AssigneeID)
 			add(is.WatcherIDs...)
+			for _, fv := range is.Fields {
+				add(fv.UserIDs...)
+			}
 			for _, c := range is.Comments {
 				add(c.AuthorID)
 			}

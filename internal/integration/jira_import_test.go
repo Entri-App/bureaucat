@@ -57,7 +57,7 @@ func TestJiraImport(t *testing.T) {
 	n := next()
 	eng, ops := fmt.Sprintf("JE%d", n), fmt.Sprintf("JO%d", n)
 	key := func(p string, num int) string { return fmt.Sprintf("%s-%d", p, num) }
-	ada, hidden := fmt.Sprintf("ada%d", n), fmt.Sprintf("u2-%d", n)
+	ada, hidden, qa := fmt.Sprintf("ada%d", n), fmt.Sprintf("u2-%d", n), fmt.Sprintf("qa%d", n)
 	adaEmail := fmt.Sprintf("ada-%d@example.test", n)
 
 	dir := t.TempDir()
@@ -78,6 +78,7 @@ func TestJiraImport(t *testing.T) {
 		Users: map[string]jiraimport.User{
 			ada:    {AccountID: ada, DisplayName: "Ada Lead", Email: adaEmail, Active: true},
 			hidden: {AccountID: hidden, DisplayName: "Bo Dev", Active: true},
+			qa:     {AccountID: qa, DisplayName: "Quinn Tester", Email: fmt.Sprintf("qa-%d@example.test", n), Active: true},
 		},
 	}
 	projects := map[string]jiraimport.Project{
@@ -89,7 +90,11 @@ func TestJiraImport(t *testing.T) {
 			},
 			Boards: []jiraimport.Board{{ID: 7, Name: "board", Type: "scrum", Columns: []jiraimport.BoardColumn{
 				{Name: "Todo", StatusIDs: []string{"10"}}, {Name: "Doing", StatusIDs: []string{"11"}}, {Name: "Done", StatusIDs: []string{"12", "13"}},
-			}}},
+			}},
+				// A board narrowed to bugs becomes a shared view; one spanning projects cannot.
+				{ID: 8, Name: "Bugs only", Type: "kanban", FilterJQL: fmt.Sprintf("project = %s AND issuetype in (Bug) ORDER BY Rank ASC", eng)},
+				{ID: 9, Name: "Everyone", Type: "kanban", FilterJQL: fmt.Sprintf("project in (%s, %s) ORDER BY Rank ASC", eng, ops)},
+			},
 			Sprints:  []jiraimport.Sprint{{ID: 31, BoardID: 7, Name: "Sprint 31", State: "active", StartDate: &sprintStart, EndDate: &sprintEnd}},
 			Versions: []jiraimport.Version{{ID: "500", Name: "v1.0", Released: true}},
 			// A work workflow and a bug workflow that share To Do.
@@ -137,7 +142,12 @@ func TestJiraImport(t *testing.T) {
 			},
 			{
 				ID: "1002", Key: key(eng, 2), Number: 2, Summary: "Story", TypeName: "Story", StatusID: "10",
-				AssigneeID: hidden, ParentKey: key(eng, 1), Created: day(2),
+				AssigneeID: hidden, ParentKey: key(eng, 1), Created: day(2), PriorityName: "Lowest",
+				Fields: []jiraimport.FieldValue{
+					{Name: "Other Assignees", Text: "Ada Lead", UserIDs: []string{ada}},
+					{Name: "QA / Tester", Text: "Quinn Tester", UserIDs: []string{qa}},
+					{Name: "Release Note title", Text: "Faster <login>"},
+				},
 				Links: []jiraimport.IssueLink{
 					{TypeName: "Blocks", Phrase: "is blocked by", Outward: false, TargetKey: key(eng, 1)},
 					// Would close a cycle with the link above, so it must become a task link.
@@ -173,8 +183,12 @@ func TestJiraImport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.UsersCreated != 2 || len(res.Projects) != 2 || res.Blockers != 1 {
+	if res.UsersCreated != 3 || len(res.Projects) != 2 || res.Blockers != 1 {
 		t.Fatalf("result = %+v", res)
+	}
+	if pr := res.Projects[0]; pr.Key != eng || strings.Join(pr.Views, ",") != "Bugs only" ||
+		strings.Join(pr.BoardsNotKept, ",") != "Everyone (shows other projects)" {
+		t.Fatalf("eng views = %v, not kept = %v", pr.Views, pr.BoardsNotKept)
 	}
 
 	admin := env.admin
@@ -214,6 +228,7 @@ func TestJiraImport(t *testing.T) {
 		t.Fatalf("modules = %+v", one.Modules)
 	}
 	if one.Description == nil || !strings.Contains(*one.Description, `src="/api/v1/uploads/`) ||
+		!strings.Contains(*one.Description, "<td>Story points (exact)</td><td>2.5</td>") ||
 		!strings.Contains(*one.Description, fmt.Sprintf(`href="/projects/%s/tasks/1"`, ops)) {
 		t.Fatalf("description = %v", one.Description)
 	}
@@ -291,18 +306,73 @@ func TestJiraImport(t *testing.T) {
 	}
 
 	var two struct {
-		ParentTaskNumber *int `json:"parent_task_number"`
+		ParentTaskNumber *int    `json:"parent_task_number"`
+		Description      *string `json:"description"`
+		Priority         int     `json:"priority"`
 		Assignees        []struct {
 			FirstName string `json:"first_name"`
 		} `json:"assignees"`
 		Modules []struct {
 			Title string `json:"title"`
 		} `json:"modules"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
 	}
 	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/tasks/2", eng), nil, http.StatusOK, &two)
 	// Work under an epic goes in the epic's module, not under the epic as a subtask.
-	if two.ParentTaskNumber != nil || len(two.Assignees) != 1 || two.Assignees[0].FirstName != "Bo" || len(two.Modules) != 1 || two.Modules[0].Title != "Epic one" {
-		t.Fatalf("task 2 = %+v", two)
+	var assigneeNames []string
+	for _, a := range two.Assignees {
+		assigneeNames = append(assigneeNames, a.FirstName)
+	}
+	slices.Sort(assigneeNames)
+	if two.ParentTaskNumber != nil || strings.Join(assigneeNames, ",") != "Ada,Bo" || len(two.Modules) != 1 || two.Modules[0].Title != "Epic one" {
+		t.Fatalf("task 2 = %+v (Other Assignees must join the assignee)", two)
+	}
+	if two.Priority != 1 || len(two.Labels) != 2 || !slices.ContainsFunc(two.Labels, func(l struct {
+		Name string `json:"name"`
+	}) bool {
+		return l.Name == "priority: lowest"
+	}) {
+		t.Fatalf("task 2 priority %d, labels %+v: Lowest must be low plus a label", two.Priority, two.Labels)
+	}
+	if two.Description == nil || !strings.Contains(*two.Description, "<h3>Jira fields</h3>") ||
+		!strings.Contains(*two.Description, "<td>QA / Tester</td><td>Quinn Tester</td>") ||
+		!strings.Contains(*two.Description, "<td>Release Note title</td><td>Faster &lt;login&gt;</td>") {
+		t.Fatalf("task 2 description = %v", two.Description)
+	}
+	var qaFollows, requireTemplate bool
+	if err := pool.QueryRow(context.Background(),
+		`SELECT EXISTS (SELECT 1 FROM task_followers f JOIN tasks t ON t.id = f.task_id JOIN projects p ON p.id = t.project_id
+		                JOIN users u ON u.id = f.user_id
+		                WHERE p.project_key = $1 AND t.task_number = 2 AND u.email = $2),
+		        (SELECT require_template FROM projects WHERE project_key = $1)`,
+		eng, fmt.Sprintf("qa-%d@example.test", n)).Scan(&qaFollows, &requireTemplate); err != nil {
+		t.Fatal(err)
+	}
+	if !qaFollows || !requireTemplate {
+		t.Fatalf("QA / Tester follows task 2: %v; project requires a template: %v", qaFollows, requireTemplate)
+	}
+
+	var views []struct {
+		Name       string          `json:"name"`
+		Visibility string          `json:"visibility"`
+		DefaultTab string          `json:"default_tab"`
+		FilterTree json.RawMessage `json:"filter_tree"`
+		Slug       string          `json:"slug"`
+	}
+	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/views", eng), nil, http.StatusOK, &views)
+	if len(views) != 1 || views[0].Name != "Bugs only" || views[0].Visibility != "shared" || views[0].DefaultTab != "board" {
+		t.Fatalf("views = %+v", views)
+	}
+	var viewTasks struct {
+		Tasks []struct {
+			TaskNumber int `json:"task_number"`
+		} `json:"tasks"`
+	}
+	admin.must(t, http.MethodGet, fmt.Sprintf("/projects/%s/tasks?view=%s", eng, views[0].Slug), nil, http.StatusOK, &viewTasks)
+	if len(viewTasks.Tasks) != 1 || viewTasks.Tasks[0].TaskNumber != 5 {
+		t.Fatalf("view tasks = %+v, want only the bug (task 5)", viewTasks.Tasks)
 	}
 	for num, wantLabel := range map[int]string{6: "", 7: "QA_Bugs"} {
 		var sub struct {
@@ -437,7 +507,7 @@ func TestJiraImport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(again.Projects) != 0 || len(again.Skipped) != 2 || again.UsersMatched != 2 {
+	if len(again.Projects) != 0 || len(again.Skipped) != 2 || again.UsersMatched != 3 {
 		t.Fatalf("rerun = %+v", again)
 	}
 }

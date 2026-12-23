@@ -72,6 +72,7 @@ func (f *projectFetcher) convertIssue(ctx context.Context, ai *apiIssue) (*Issue
 		issue.ParentKey = fields.Parent.Key
 	}
 	issue.StoryPoints = f.storyPoints(ai.Fields)
+	issue.Fields = fieldValues(ai.Fields, f.site.Fields.Other, f.addUser)
 	if id := f.site.Fields.StartDate; id != "" {
 		var s string
 		if json.Unmarshal(ai.Fields[id], &s) == nil {

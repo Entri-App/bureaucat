@@ -174,6 +174,14 @@ func defaultStateIndex(statuses []Status) int {
 	return 0
 }
 
+// lowestPriorityLabel marks issues that had Jira's "Lowest" priority, which shares
+// Bureaucat's low level with "Low".
+const lowestPriorityLabel = "priority: lowest"
+
+func isLowestPriority(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "lowest")
+}
+
 // priorityFor maps Jira's priority names (default and common custom schemes) to
 // Bureaucat's 0 none, 1 low, 2 medium, 3 high, 4 urgent.
 func priorityFor(name string) int32 {
@@ -311,6 +319,7 @@ const (
 	typeLabelColor      = "#8B5CF6"
 	componentLabelColor = "#14B8A6"
 	jiraLabelColor      = "#3B82F6"
+	lowestPriorityColor = "#94A3B8"
 )
 
 // workTypeColors gives Jira's common work types (issue types) their own label colour,
