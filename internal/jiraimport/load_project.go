@@ -458,8 +458,15 @@ func (pl *projectLoad) writeTaskDetails(ctx context.Context, tx pgx.Tx) error {
 			}
 		}
 
-		if sid, ok := latestSprint(is.SprintIDs, pl.sprints); ok {
-			cycleTasks = append(cycleTasks, []any{pl.cycles[sid], taskID, created, by})
+		// The latest sprint is the task's cycle; the sprints it was carried over from stay as history.
+		if latest, ok := latestSprint(is.SprintIDs, pl.sprints); ok {
+			seenCycle := map[uuid.UUID]bool{}
+			for _, sid := range is.SprintIDs {
+				if cid, ok := pl.cycles[sid]; ok && !seenCycle[cid] {
+					seenCycle[cid] = true
+					cycleTasks = append(cycleTasks, []any{cid, taskID, created, by, sid == latest})
+				}
+			}
 		}
 
 		seenFollower := map[uuid.UUID]bool{}
@@ -501,7 +508,7 @@ func (pl *projectLoad) writeTaskDetails(ctx context.Context, tx pgx.Tx) error {
 		{"task_assignees", []string{"task_id", "user_id", "assigned_at", "assigned_by"}, assignees},
 		{"task_labels", []string{"task_id", "label_id", "added_at", "added_by"}, taskLabels},
 		{"module_tasks", []string{"module_id", "task_id", "added_at", "added_by"}, moduleTasks},
-		{"cycle_tasks", []string{"cycle_id", "task_id", "added_at", "added_by"}, cycleTasks},
+		{"cycle_tasks", []string{"cycle_id", "task_id", "added_at", "added_by", "is_current"}, cycleTasks},
 		{"task_followers", []string{"task_id", "user_id", "followed_at"}, followers},
 		{"attachments", []string{"upload_id", "entity_type", "entity_id", "created_by", "created_at"}, attachments},
 		{"task_links", []string{"id", "task_id", "url", "title", "created_by", "created_at"}, links},
