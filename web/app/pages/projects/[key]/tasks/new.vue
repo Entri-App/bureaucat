@@ -87,28 +87,42 @@ watch(
 const projectTypes = computed(() => types[projectKey.value] ?? []);
 // With the workflow engine on, new tasks may only start in an entry state of
 // the workflow their type follows (the project default when untyped).
-const startStates = computed(() => {
+const startWorkflow = computed(() => {
   const key = projectKey.value;
-  const wf = workflowForTask(key, { project_key: key, state_id: "", task_type_id: form.value.task_type_id }, projectTypes.value);
-  const entry = entryStateIds(wf);
+  return workflowForTask(key, { project_key: key, state_id: "", task_type_id: form.value.task_type_id }, projectTypes.value);
+});
+const startStates = computed(() => {
+  const entry = entryStateIds(startWorkflow.value);
   return entry ? states.value.filter((s) => entry.has(s.id)) : states.value;
 });
 const defaultState = computed(
   () => startStates.value.find((s) => s.is_default) ?? (startStates.value === states.value ? undefined : startStates.value[0])
 );
-watch(startStates, (list) => {
+// A new type starts the task in its workflow's first entry state; with no
+// workflow restricting it, the chosen state stays. When the type's workflow
+// hasn't loaded yet, the reset waits for it unless the user picks a state first.
+const resetStateOnLoad = ref(false);
+watch(
+  () => form.value.task_type_id,
+  () => {
+    resetStateOnLoad.value = !startWorkflow.value;
+    if (startWorkflow.value && startStates.value !== states.value) {
+      form.value.state_id = defaultState.value?.id || "";
+    }
+  }
+);
+watch([startStates, startWorkflow], ([list, wf]) => {
+  if (resetStateOnLoad.value && wf) {
+    resetStateOnLoad.value = false;
+    if (list !== states.value) {
+      form.value.state_id = defaultState.value?.id || "";
+      return;
+    }
+  }
   if (form.value.state_id && !list.some((s) => s.id === form.value.state_id)) {
     form.value.state_id = defaultState.value?.id || "";
   }
 });
-// A new type starts the task in its workflow's first entry state; with no
-// workflow restricting it, the chosen state stays.
-watch(
-  () => form.value.task_type_id,
-  () => {
-    if (startStates.value !== states.value) form.value.state_id = defaultState.value?.id || "";
-  }
-);
 
 const isMember = computed(
   () => currentProject.value?.role === "admin" || currentProject.value?.role === "member"
@@ -411,7 +425,7 @@ onMounted(() => {
 
               <div class="space-y-2">
                 <Label for="state">State</Label>
-                <Select v-model="form.state_id" :disabled="loading">
+                <Select v-model="form.state_id" :disabled="loading" @update:model-value="resetStateOnLoad = false">
                   <SelectTrigger id="state" class="w-full">
                     <SelectValue placeholder="Select a state" />
                   </SelectTrigger>

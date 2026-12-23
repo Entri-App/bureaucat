@@ -20,7 +20,7 @@ const props = withDefaults(
 const emit = defineEmits<{ updated: [task: Task] }>();
 
 const { updateTask } = useTasks();
-const { workflowForTask } = useWorkflow();
+const { workflowForTask, listWorkflows, getWorkflowDetail } = useWorkflow();
 const { types, listTaskTypes } = useTaskTypes();
 watch(
   () => props.projectKey,
@@ -42,6 +42,7 @@ const saving = ref(false);
 const choosing = ref(false);
 const pendingTypeId = ref<string | null>(null);
 const chosenStateId = ref("");
+const loadError = ref<string | null>(null);
 
 const pendingWorkflow = computed(() =>
   choosing.value
@@ -68,6 +69,27 @@ watch(startStates, (list) => {
   }
 });
 
+// workflowForTask stays undefined when a load fails, so load the pending
+// workflow here too and keep its error for the dialog.
+async function loadPendingWorkflow(typeId: string | null) {
+  const key = props.projectKey;
+  const stale = () => !choosing.value || pendingTypeId.value !== typeId;
+  const list = await listWorkflows(key);
+  if (stale()) return;
+  if (!list.success || !list.data) {
+    loadError.value = list.error || "Failed to load workflow";
+    return;
+  }
+  const typeWorkflowId = typeId ? projectTypes.value.find((t) => t.id === typeId)?.workflow_id : null;
+  const id = typeWorkflowId ?? list.data.find((s) => s.is_default)?.id;
+  if (!id) {
+    loadError.value = "Failed to load workflow";
+    return;
+  }
+  const res = await getWorkflowDetail(key, id);
+  if (!stale() && !res.success) loadError.value = res.error || "Failed to load workflow";
+}
+
 async function patch(data: { task_type_id: string | null; state_id?: string }) {
   saving.value = true;
   const res = await updateTask(props.projectKey, props.task.task_number, data);
@@ -86,7 +108,9 @@ async function change(typeId: string | null) {
   if (res.error?.includes("pick one of its start states")) {
     pendingTypeId.value = typeId;
     chosenStateId.value = "";
+    loadError.value = null;
     choosing.value = true;
+    void loadPendingWorkflow(typeId);
     return;
   }
   toast.error(res.error || "Failed to update type");
@@ -119,11 +143,15 @@ async function confirm() {
             {{ pendingTypeName }} tasks follow the "{{ pendingWorkflow.name }}" workflow, which doesn't use
             the state {{ task.state_name }}. Choose where this task starts in it.
           </template>
+          <template v-else-if="loadError">Couldn't load the workflow for {{ pendingTypeName }}.</template>
           <template v-else>Loading the workflow for {{ pendingTypeName }}…</template>
         </DialogDescription>
       </DialogHeader>
 
-      <div v-if="!pendingWorkflow" class="flex justify-center py-6">
+      <p v-if="!pendingWorkflow && loadError" class="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+        {{ loadError }}
+      </p>
+      <div v-else-if="!pendingWorkflow" class="flex justify-center py-6">
         <Loader2 class="size-5 animate-spin text-muted-foreground" />
       </div>
       <p v-else-if="startStates.length === 0" class="text-sm text-muted-foreground">
