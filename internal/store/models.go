@@ -650,12 +650,6 @@ type ProjectView struct {
 	DefaultTab  string             `json:"default_tab"`
 }
 
-type ProjectWorkflow struct {
-	ProjectID uuid.UUID          `json:"project_id"`
-	Enabled   bool               `json:"enabled"`
-	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
-}
-
 type RefreshToken struct {
 	ID        uuid.UUID          `json:"id"`
 	UserID    uuid.UUID          `json:"user_id"`
@@ -836,6 +830,16 @@ type WebhookProject struct {
 	ProjectID uuid.UUID `json:"project_id"`
 }
 
+type Workflow struct {
+	ID        uuid.UUID          `json:"id"`
+	ProjectID uuid.UUID          `json:"project_id"`
+	Name      string             `json:"name"`
+	IsDefault bool               `json:"is_default"`
+	Enabled   bool               `json:"enabled"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
 type WorkflowState struct {
 	StateID          uuid.UUID `json:"state_id"`
 	ProjectID        uuid.UUID `json:"project_id"`
@@ -845,12 +849,14 @@ type WorkflowState struct {
 	RequiresDueDate  bool      `json:"requires_due_date"`
 	RequiresAssignee bool      `json:"requires_assignee"`
 	RequiresEstimate bool      `json:"requires_estimate"`
+	WorkflowID       uuid.UUID `json:"workflow_id"`
 }
 
 type WorkflowStateAction struct {
-	StateID uuid.UUID `json:"state_id"`
-	Action  string    `json:"action"`
-	UserID  uuid.UUID `json:"user_id"`
+	StateID    uuid.UUID `json:"state_id"`
+	Action     string    `json:"action"`
+	UserID     uuid.UUID `json:"user_id"`
+	WorkflowID uuid.UUID `json:"workflow_id"`
 }
 
 type WorkflowTransition struct {
@@ -861,6 +867,7 @@ type WorkflowTransition struct {
 	AllowAssignees bool      `json:"allow_assignees"`
 	AllowCreator   bool      `json:"allow_creator"`
 	IsAuto         bool      `json:"is_auto"`
+	WorkflowID     uuid.UUID `json:"workflow_id"`
 }
 
 type WorkflowTransitionMover struct {
