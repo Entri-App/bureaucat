@@ -300,8 +300,8 @@ ORDER BY name ASC;
 -- ==================== TASKS ====================
 
 -- name: CreateTask :one
-INSERT INTO tasks (project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, estimate)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, sqlc.narg('parent_task_id'), sqlc.narg('estimate'))
+INSERT INTO tasks (project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, estimate, task_type_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, sqlc.narg('parent_task_id'), sqlc.narg('estimate'), sqlc.narg('task_type_id'))
 RETURNING id, project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, created_at, updated_at, deleted_at, estimate;
 
 -- name: GetNextTaskNumber :one
@@ -325,7 +325,7 @@ LEFT JOIN tasks pt ON t.parent_task_id = pt.id AND pt.deleted_at IS NULL
 WHERE t.id = $1 AND t.deleted_at IS NULL;
 
 -- name: GetTaskByProjectAndNumber :one
-SELECT t.id, t.project_id, t.task_number, t.title, t.description, t.state_id, t.priority, t.created_by, t.start_date, t.due_date, t.parent_task_id, t.created_at, t.updated_at, t.deleted_at, t.estimate,
+SELECT t.id, t.project_id, t.task_number, t.title, t.description, t.state_id, t.priority, t.created_by, t.start_date, t.due_date, t.parent_task_id, t.created_at, t.updated_at, t.deleted_at, t.estimate, t.task_type_id,
        p.project_key,
        ps.name as state_name, ps.state_type, ps.color as state_color,
        u.username as creator_username, u.first_name as creator_first_name, u.last_name as creator_last_name, u.avatar_url as creator_avatar_url,
@@ -348,6 +348,7 @@ SET title = COALESCE(sqlc.narg('title'), title),
     start_date = CASE WHEN sqlc.arg('update_start_date')::bool THEN sqlc.narg('start_date') ELSE start_date END,
     due_date = CASE WHEN sqlc.arg('update_due_date')::bool THEN sqlc.narg('due_date') ELSE due_date END,
     estimate = CASE WHEN sqlc.arg('update_estimate')::bool THEN sqlc.narg('estimate')::int ELSE estimate END,
+    task_type_id = CASE WHEN sqlc.arg('set_task_type')::bool THEN sqlc.narg('task_type_id')::uuid ELSE task_type_id END,
     updated_at = NOW()
 WHERE id = sqlc.arg('id') AND project_id = sqlc.arg('project_id') AND deleted_at IS NULL
 RETURNING id, project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, created_at, updated_at, deleted_at, estimate;
@@ -365,6 +366,7 @@ UPDATE tasks
 SET project_id = sqlc.arg('project_id'),
     task_number = sqlc.arg('task_number'),
     state_id = sqlc.arg('state_id'),
+    task_type_id = NULL,
     updated_at = NOW()
 WHERE id = sqlc.arg('id') AND deleted_at IS NULL
 RETURNING id, project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, created_at, updated_at, deleted_at, estimate;

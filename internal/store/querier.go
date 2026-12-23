@@ -69,6 +69,8 @@ type Querier interface {
 	// so a slow endpoint can't starve the rest.
 	ClaimWebhookDeliveries(ctx context.Context) ([]ClaimWebhookDeliveriesRow, error)
 	ClearGitConnectionProjects(ctx context.Context, connectionID uuid.UUID) error
+	// Soft-deleted tasks no longer count as users of a type, but still hold its foreign key.
+	ClearTaskTypeOnDeletedTasks(ctx context.Context, taskTypeID pgtype.UUID) error
 	ClearWebhookProjects(ctx context.Context, webhookID uuid.UUID) error
 	// Merge a new activity into an existing open notification: bump the count,
 	// update the latest actor/type/comment, and re-surface as unread.
@@ -101,6 +103,7 @@ type Querier interface {
 	CountTaskComments(ctx context.Context, taskID uuid.UUID) (int64, error)
 	CountTaskLinks(ctx context.Context, taskID uuid.UUID) (int64, error)
 	CountTasksInState(ctx context.Context, stateID uuid.UUID) (int64, error)
+	CountTasksOfType(ctx context.Context, taskTypeID pgtype.UUID) (int32, error)
 	CountTopLevelTasks(ctx context.Context) (int64, error)
 	CountUnreadNotifications(ctx context.Context, arg CountUnreadNotificationsParams) (int64, error)
 	CountUserActivity(ctx context.Context, arg CountUserActivityParams) (int64, error)
@@ -152,6 +155,7 @@ type Querier interface {
 	CreateTaskLink(ctx context.Context, arg CreateTaskLinkParams) (TaskLink, error)
 	// ==================== TASK TEMPLATES ====================
 	CreateTaskTemplate(ctx context.Context, arg CreateTaskTemplateParams) (TaskTemplate, error)
+	CreateTaskType(ctx context.Context, arg CreateTaskTypeParams) (TaskType, error)
 	CreateUpload(ctx context.Context, arg CreateUploadParams) (Upload, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error)
 	CreateWebhook(ctx context.Context, arg CreateWebhookParams) (Webhook, error)
@@ -177,6 +181,7 @@ type Querier interface {
 	DeleteTaskLink(ctx context.Context, arg DeleteTaskLinkParams) error
 	DeleteTaskModuleLinks(ctx context.Context, taskID uuid.UUID) error
 	DeleteTaskTemplate(ctx context.Context, id uuid.UUID) error
+	DeleteTaskType(ctx context.Context, id uuid.UUID) (int64, error)
 	DeleteUpload(ctx context.Context, id uuid.UUID) error
 	DeleteUserByID(ctx context.Context, id uuid.UUID) error
 	DeleteWebhook(ctx context.Context, id uuid.UUID) error
@@ -261,6 +266,8 @@ type Querier interface {
 	// Which of the fields a workflow state can require the task has now.
 	GetTaskRequiredFields(ctx context.Context, id uuid.UUID) (GetTaskRequiredFieldsRow, error)
 	GetTaskTemplateByID(ctx context.Context, id uuid.UUID) (TaskTemplate, error)
+	GetTaskType(ctx context.Context, id uuid.UUID) (TaskType, error)
+	GetTaskTypeByName(ctx context.Context, arg GetTaskTypeByNameParams) (TaskType, error)
 	GetUploadByID(ctx context.Context, id uuid.UUID) (Upload, error)
 	GetUserByEmail(ctx context.Context, email string) (GetUserByEmailRow, error)
 	GetUserByEmailOrUsername(ctx context.Context, email string) (GetUserByEmailOrUsernameRow, error)
@@ -410,6 +417,9 @@ type Querier interface {
 	ListTaskPullRequests(ctx context.Context, taskID uuid.UUID) ([]ListTaskPullRequestsRow, error)
 	ListTaskReactions(ctx context.Context, taskID uuid.UUID) ([]ListTaskReactionsRow, error)
 	ListTaskTemplates(ctx context.Context, projectID uuid.UUID) ([]TaskTemplate, error)
+	// ==================== TASK TYPES ====================
+	ListTaskTypes(ctx context.Context, projectID uuid.UUID) ([]ListTaskTypesRow, error)
+	ListTaskTypesForTasks(ctx context.Context, taskIds []uuid.UUID) ([]ListTaskTypesForTasksRow, error)
 	// Tasks parked in the source state of one of the workflow's automatic transitions.
 	ListTasksInAutoTransitionStates(ctx context.Context, workflowID uuid.UUID) ([]ListTasksInAutoTransitionStatesRow, error)
 	ListTransitionMoverIDs(ctx context.Context, transitionID uuid.UUID) ([]uuid.UUID, error)
@@ -586,6 +596,7 @@ type Querier interface {
 	UpdateProjectView(ctx context.Context, arg UpdateProjectViewParams) (UpdateProjectViewRow, error)
 	UpdateTask(ctx context.Context, arg UpdateTaskParams) (UpdateTaskRow, error)
 	UpdateTaskTemplate(ctx context.Context, arg UpdateTaskTemplateParams) (TaskTemplate, error)
+	UpdateTaskType(ctx context.Context, arg UpdateTaskTypeParams) (TaskType, error)
 	UpdateUserAvatarURL(ctx context.Context, arg UpdateUserAvatarURLParams) error
 	UpdateUserEmailNotifications(ctx context.Context, arg UpdateUserEmailNotificationsParams) error
 	UpdateUserPassword(ctx context.Context, arg UpdateUserPasswordParams) error

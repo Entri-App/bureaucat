@@ -45,6 +45,7 @@ const (
 	AutoCloseBlocked ActivityType = "auto_close_blocked"
 	LinkAdded        ActivityType = "link_added"
 	LinkRemoved      ActivityType = "link_removed"
+	TaskTypeChanged  ActivityType = "task_type_changed"
 )
 
 // Notifier fans out a logged activity to per-user notifications. It is defined
