@@ -19,11 +19,11 @@ const shown = computed(() =>
 const heading = computed(() => {
   switch (preview.value?.mode) {
     case "changes":
-      return `Changes to the ${projectKey.value} workflow`;
+      return `Changes to the ${projectKey.value} default workflow`;
     case "new":
-      return `New workflow for ${projectKey.value}`;
+      return `New default workflow for ${projectKey.value}`;
     default:
-      return `${projectKey.value} workflow as saved`;
+      return `${projectKey.value} default workflow as saved`;
   }
 });
 
