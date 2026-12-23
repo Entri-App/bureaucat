@@ -690,6 +690,9 @@ func (h *CycleHandler) AddCycleTasks(c *echo.Context) error {
 		return err
 	}
 
+	if err := h.store.EndPastCycleMemberships(ctx, store.EndPastCycleMembershipsParams{CycleID: cycleID, TaskIds: ids}); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to add tasks to cycle")
+	}
 	if err := h.store.AddTasksToCycle(ctx, store.AddTasksToCycleParams{
 		CycleID: cycleID,
 		TaskIds: ids,

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ChevronDown, Loader2, Maximize2, Check } from "lucide-vue-next";
 import { toast } from "vue-sonner";
-import type { CycleSibling } from "~/types";
+import type { CycleSibling, TaskPastCycle } from "~/types";
 
 const props = withDefaults(
   defineProps<{
@@ -9,10 +9,11 @@ const props = withDefaults(
     taskId: string;
     cycleId?: string;
     cycleTitle?: string;
+    pastCycles?: TaskPastCycle[];
     canEdit: boolean;
     dense?: boolean;
   }>(),
-  { dense: false }
+  { dense: false, pastCycles: () => [] }
 );
 
 const emit = defineEmits<{
@@ -54,8 +55,10 @@ async function selectCycle(cycle: CycleSibling) {
   }
 
   updating.value = true;
-  // A task belongs to at most one cycle, so detach from the current one first.
-  if (props.cycleId) {
+  // A task is current in at most one cycle, so detach from the current one first.
+  // A cycle that has ended keeps the task as history: adding it elsewhere carries it over.
+  const current = cycles.value.find((c) => c.id === props.cycleId);
+  if (props.cycleId && current?.status !== "completed") {
     const removed = await removeTaskFromCycle(props.projectKey, props.cycleId, props.taskId);
     if (!removed.success) {
       updating.value = false;
@@ -98,103 +101,112 @@ function formatRange(cycle: CycleSibling): string {
 </script>
 
 <template>
-  <div class="flex items-center justify-between gap-2">
-    <p class="shrink-0 text-xs text-muted-foreground">Cycle</p>
+  <div>
+    <div class="flex items-center justify-between gap-2">
+      <p class="shrink-0 text-xs text-muted-foreground">Cycle</p>
 
-    <div class="flex min-w-0 items-center gap-1" :class="canEdit ? '' : dense ? 'pr-[30px]' : 'pr-8'">
-      <NuxtLink
-        v-if="canEdit && cycleId"
-        :to="`/projects/${projectKey}/cycles/${cycleId}`"
-        aria-label="Open cycle"
-        title="Open cycle"
-        class="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
-      >
-        <Maximize2 class="size-3.5 opacity-50" />
-      </NuxtLink>
+      <div class="flex min-w-0 items-center gap-1" :class="canEdit ? '' : dense ? 'pr-[30px]' : 'pr-8'">
+        <NuxtLink
+          v-if="canEdit && cycleId"
+          :to="`/projects/${projectKey}/cycles/${cycleId}`"
+          aria-label="Open cycle"
+          title="Open cycle"
+          class="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
+        >
+          <Maximize2 class="size-3.5 opacity-50" />
+        </NuxtLink>
 
-      <Popover v-if="canEdit" v-model:open="open">
-        <PopoverTrigger as-child>
-          <Button
-            variant="ghost"
-            role="combobox"
-            class="h-auto min-w-0 shrink gap-1.5 px-0 py-0 font-medium hover:bg-transparent has-[>svg]:pl-0"
-            :class="[cycleId ? '' : 'text-muted-foreground', dense ? 'text-xs' : '']"
-            :disabled="updating"
-          >
-            <Loader2 v-if="updating" class="size-3.5 animate-spin" />
-            <span class="truncate" :title="cycleTitle">{{ cycleTitle || "None" }}</span>
-            <ChevronDown class="shrink-0 opacity-50" :class="dense ? 'size-3' : 'size-3.5'" />
-          </Button>
-        </PopoverTrigger>
-        <PopoverContent align="end" class="w-64 p-0">
-          <div v-if="loadingCycles" class="flex items-center justify-center py-3">
-            <Loader2 class="size-4 animate-spin text-muted-foreground" />
-          </div>
-          <Command v-else>
-            <CommandInput placeholder="Search cycles..." />
-            <CommandList>
-              <p
-                v-if="!cycles.length"
-                class="px-2 py-3 text-center text-xs text-muted-foreground"
-              >
-                No cycles in this project
-              </p>
-              <CommandEmpty>No cycle found.</CommandEmpty>
-              <CommandGroup>
-                <CommandItem
-                  v-for="cycle in cycles"
-                  :key="cycle.id"
-                  :value="`${cycle.title} ${cycle.id}`"
-                  @select="selectCycle(cycle)"
+        <Popover v-if="canEdit" v-model:open="open">
+          <PopoverTrigger as-child>
+            <Button
+              variant="ghost"
+              role="combobox"
+              class="h-auto min-w-0 shrink gap-1.5 px-0 py-0 font-medium hover:bg-transparent has-[>svg]:pl-0"
+              :class="[cycleId ? '' : 'text-muted-foreground', dense ? 'text-xs' : '']"
+              :disabled="updating"
+            >
+              <Loader2 v-if="updating" class="size-3.5 animate-spin" />
+              <span class="truncate" :title="cycleTitle">{{ cycleTitle || "None" }}</span>
+              <ChevronDown class="shrink-0 opacity-50" :class="dense ? 'size-3' : 'size-3.5'" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" class="w-64 p-0">
+            <div v-if="loadingCycles" class="flex items-center justify-center py-3">
+              <Loader2 class="size-4 animate-spin text-muted-foreground" />
+            </div>
+            <Command v-else>
+              <CommandInput placeholder="Search cycles..." />
+              <CommandList>
+                <p
+                  v-if="!cycles.length"
+                  class="px-2 py-3 text-center text-xs text-muted-foreground"
                 >
-                  <Check
-                    class="size-3.5"
-                    :class="cycle.id === cycleId ? 'opacity-100' : 'opacity-0'"
-                  />
-                  <span class="min-w-0 flex-1">
-                    <span class="block truncate">{{ cycle.title }}</span>
-                    <span class="block text-xs text-muted-foreground">
-                      {{ statusLabels[cycle.status] || cycle.status }} · {{ formatRange(cycle) }}
-                    </span>
-                  </span>
-                  <NuxtLink
-                    :to="`/projects/${projectKey}/cycles/${cycle.id}`"
-                    :aria-label="`Open ${cycle.title}`"
-                    title="Open cycle"
-                    class="shrink-0 cursor-pointer text-muted-foreground transition-colors hover:text-foreground"
-                    @click.stop="open = false"
-                  >
-                    <Maximize2 class="size-3.5 text-current opacity-50" />
-                  </NuxtLink>
-                </CommandItem>
-              </CommandGroup>
-              <template v-if="cycleId">
-                <CommandSeparator />
+                  No cycles in this project
+                </p>
+                <CommandEmpty>No cycle found.</CommandEmpty>
                 <CommandGroup>
                   <CommandItem
-                    value="remove-from-cycle"
-                    class="text-destructive data-[highlighted]:text-destructive"
-                    @select="clearCycle"
+                    v-for="cycle in cycles"
+                    :key="cycle.id"
+                    :value="`${cycle.title} ${cycle.id}`"
+                    @select="selectCycle(cycle)"
                   >
-                    Remove from cycle
+                    <Check
+                      class="size-3.5"
+                      :class="cycle.id === cycleId ? 'opacity-100' : 'opacity-0'"
+                    />
+                    <span class="min-w-0 flex-1">
+                      <span class="block truncate">{{ cycle.title }}</span>
+                      <span class="block text-xs text-muted-foreground">
+                        {{ statusLabels[cycle.status] || cycle.status }} · {{ formatRange(cycle) }}
+                      </span>
+                    </span>
+                    <NuxtLink
+                      :to="`/projects/${projectKey}/cycles/${cycle.id}`"
+                      :aria-label="`Open ${cycle.title}`"
+                      title="Open cycle"
+                      class="shrink-0 cursor-pointer text-muted-foreground transition-colors hover:text-foreground"
+                      @click.stop="open = false"
+                    >
+                      <Maximize2 class="size-3.5 text-current opacity-50" />
+                    </NuxtLink>
                   </CommandItem>
                 </CommandGroup>
-              </template>
-            </CommandList>
-          </Command>
-        </PopoverContent>
-      </Popover>
+                <template v-if="cycleId">
+                  <CommandSeparator />
+                  <CommandGroup>
+                    <CommandItem
+                      value="remove-from-cycle"
+                      class="text-destructive data-[highlighted]:text-destructive"
+                      @select="clearCycle"
+                    >
+                      Remove from cycle
+                    </CommandItem>
+                  </CommandGroup>
+                </template>
+              </CommandList>
+            </Command>
+          </PopoverContent>
+        </Popover>
 
-      <NuxtLink
-        v-else-if="cycleId"
-        :to="`/projects/${projectKey}/cycles/${cycleId}`"
-        class="min-w-0 truncate font-medium hover:underline"
-        :class="dense ? 'text-xs' : 'text-sm'"
-        :title="cycleTitle"
-      >
-        {{ cycleTitle }}
-      </NuxtLink>
-      <span v-else class="text-muted-foreground" :class="dense ? 'text-xs' : 'text-sm'">None</span>
+        <NuxtLink
+          v-else-if="cycleId"
+          :to="`/projects/${projectKey}/cycles/${cycleId}`"
+          class="min-w-0 truncate font-medium hover:underline"
+          :class="dense ? 'text-xs' : 'text-sm'"
+          :title="cycleTitle"
+        >
+          {{ cycleTitle }}
+        </NuxtLink>
+        <span v-else class="text-muted-foreground" :class="dense ? 'text-xs' : 'text-sm'">None</span>
+      </div>
     </div>
+    <p v-if="pastCycles.length" class="mt-1 text-right text-xs text-muted-foreground">
+      Carried over from
+      <template v-for="(past, i) in pastCycles" :key="past.id">
+        <NuxtLink :to="`/projects/${projectKey}/cycles/${past.id}`" class="hover:underline">{{ past.title }}</NuxtLink
+        ><template v-if="i < pastCycles.length - 1">, </template>
+      </template>
+    </p>
   </div>
 </template>

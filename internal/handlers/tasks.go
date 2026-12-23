@@ -152,6 +152,7 @@ type TaskResponse struct {
 	SubtaskCount     int               `json:"subtask_count"`
 	CycleID          *uuid.UUID        `json:"cycle_id,omitempty"`
 	CycleTitle       *string           `json:"cycle_title,omitempty"`
+	PastCycles       []TaskCycleInfo   `json:"past_cycles,omitempty"`
 	Modules          []TaskModuleInfo  `json:"modules,omitempty"`
 	Followers        []FollowerResponse `json:"followers,omitempty"`
 	SearchMatch      *store.TaskMatch   `json:"search_match,omitempty"`
@@ -928,6 +929,7 @@ func (h *TaskHandler) GetTask(c *echo.Context) error {
 		CommentCount:     int(task.CommentCount),
 		CycleID:          cycleID,
 		CycleTitle:       cycleTitle,
+		PastCycles:       h.getTaskPastCycles(ctx, task.ID),
 		Modules:          h.getTaskModules(ctx, task.ID),
 		Followers:        h.getTaskFollowers(ctx, task.ID),
 		CreatedAt:       task.CreatedAt.Time,
@@ -948,8 +950,27 @@ func (h *TaskHandler) getTaskModules(ctx context.Context, taskID uuid.UUID) []Ta
 	return modules
 }
 
-// getTaskCycle returns the cycle a task belongs to, if any. A task belongs to
-// at most one cycle.
+// TaskCycleInfo names a cycle a task was in.
+type TaskCycleInfo struct {
+	ID    uuid.UUID `json:"id"`
+	Title string    `json:"title"`
+}
+
+// getTaskPastCycles returns the cycles a task was carried over from, latest first.
+func (h *TaskHandler) getTaskPastCycles(ctx context.Context, taskID uuid.UUID) []TaskCycleInfo {
+	rows, err := h.store.ListTaskPastCycles(ctx, taskID)
+	if err != nil {
+		return nil
+	}
+	cycles := make([]TaskCycleInfo, len(rows))
+	for i, r := range rows {
+		cycles[i] = TaskCycleInfo{ID: r.ID, Title: r.Title}
+	}
+	return cycles
+}
+
+// getTaskCycle returns the cycle a task belongs to now, if any. A task is current
+// in at most one cycle; the cycles it was carried over from are its past cycles.
 func (h *TaskHandler) getTaskCycle(ctx context.Context, taskID uuid.UUID) (*uuid.UUID, *string) {
 	cycleID, err := h.store.GetTaskCycleID(ctx, taskID)
 	if err != nil {

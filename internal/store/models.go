@@ -429,10 +429,11 @@ type Cycle struct {
 }
 
 type CycleTask struct {
-	CycleID uuid.UUID          `json:"cycle_id"`
-	TaskID  uuid.UUID          `json:"task_id"`
-	AddedAt pgtype.Timestamptz `json:"added_at"`
-	AddedBy uuid.UUID          `json:"added_by"`
+	CycleID   uuid.UUID          `json:"cycle_id"`
+	TaskID    uuid.UUID          `json:"task_id"`
+	AddedAt   pgtype.Timestamptz `json:"added_at"`
+	AddedBy   uuid.UUID          `json:"added_by"`
+	IsCurrent bool               `json:"is_current"`
 }
 
 type Feedback struct {
