@@ -139,12 +139,17 @@ Workspace membership is the access boundary. The `project_access` view (migratio
 
 ### Workflow Routes (project-scoped)
 ```
-GET    /api/v1/projects/:key/workflow          # Graph config + enabled (any project role)
-PUT    /api/v1/projects/:key/workflow          # Replace graph atomically (project admin)
-PUT    /api/v1/projects/:key/workflow/enabled  # Toggle enforcement, config kept (project admin)
+GET|POST       /api/v1/projects/:key/workflows                      # List (any project role) / create (project admin)
+GET|PUT|DELETE /api/v1/projects/:key/workflows/:workflowId          # Get / replace graph atomically / delete (project admin; not the default)
+PUT            /api/v1/projects/:key/workflows/:workflowId/enabled  # Toggle enforcement, config kept (project admin)
+PUT            /api/v1/projects/:key/workflows/:workflowId/default  # Make it the project default (project admin)
+GET|POST       /api/v1/projects/:key/task-types                     # List (any role) / create (project admin); a type may name a workflow_id
+PATCH|DELETE   /api/v1/projects/:key/task-types/:typeId             # Update / delete (project admin)
+GET|PUT        /api/v1/projects/:key/workflow, PUT .../workflow/enabled  # Aliases for the default workflow
 ```
-Opt-in per project. Enforced in `internal/workflow` from `CreateTask` (entry states), `UpdateTask` (edges are an allowlist, optional movers: users/assignees/creator) and on-enter assignee actions (also on cross-project move-in). Admins are not exempt.
-Moves (`moveTaskTx`): only the task's creator or a project admin can move it out (same rule as delete). A move into a workflow-enabled project lands in its entry state (default if entry, else first by position) and is refused if it has none, then follows that state's automatic transition if satisfied (the move counts as a visit). Every moved task, subtasks included, logs `task_moved`.
+Opt-in per project, one or more workflows per project (migrations 0065/0066: `workflows`, one `is_default` per project; per-project `task_types` with optional `workflow_id`; nullable `tasks.task_type_id`). A task follows its type's workflow, else the project default; the `task_workflows` view resolves it and `workflow.ForType` is the engine's lookup. A project with no workflows is unenforced; each workflow has its own enabled flag, entry states and transitions. Enforced in `internal/workflow` from `CreateTask` (entry states), `UpdateTask` (edges are an allowlist, optional movers: users/assignees/creator) and on-enter assignee actions (also on cross-project move-in). Admins are not exempt.
+Type change: a PATCH that changes `task_type_id` while the current state isn't in the new enabled workflow gets 422 `the "<name>" workflow does not use the state "<state>"; pick one of its start states`, unless the same PATCH also sets an entry state of that workflow.
+Moves (`moveTaskTx`): only the task's creator or a project admin can move it out (same rule as delete). The moved task gets the destination type of the same name (or none) and lands in the entry state of the workflow that type follows, when that workflow is enabled (default if entry, else first by position; refused if it has none); otherwise its state is remapped by name. It then follows that state's automatic transition if satisfied (the move counts as a visit). Every moved task, subtasks included, logs `task_moved`.
 Automatic transitions (`is_auto` + `required_state_ids`) can't be made by hand: after a manual state change in `UpdateTask`, `workflow.AutoAdvance` moves the task on once its activity log shows every required state (one hop, at most one per state). Saving the workflow or enabling it re-checks tasks already parked in an auto edge's source state, without notifications.
 
 ### Template Routes (project-scoped)
