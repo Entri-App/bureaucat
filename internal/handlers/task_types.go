@@ -475,6 +475,8 @@ func (h *ProjectHandler) DeleteTaskType(c *echo.Context) error {
 	}
 	if _, err := q.DeleteTaskType(ctx, tt.ID); err != nil {
 		if isForeignKeyViolation(err) {
+			// Release the connection before counting through the pool.
+			tx.Rollback(ctx)
 			count, cerr := h.store.CountTasksOfType(ctx, typeID)
 			if cerr != nil || count == 0 {
 				return echo.NewHTTPError(http.StatusConflict, "tasks use this type")
@@ -487,6 +489,14 @@ func (h *ProjectHandler) DeleteTaskType(c *echo.Context) error {
 		return fail
 	}
 	return c.NoContent(http.StatusNoContent)
+}
+
+// taskTypeFKey is the foreign key from tasks to their type. A write that trips it
+// gave a task a type deleted after the request checked it.
+const taskTypeFKey = "tasks_task_type_id_fkey"
+
+func taskTypeDeleted() error {
+	return echo.NewHTTPError(http.StatusConflict, "task type was deleted")
 }
 
 func tasksUseType(count int) error {

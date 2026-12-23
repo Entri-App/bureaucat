@@ -210,3 +210,15 @@ FROM workflows w
 JOIN workflow_transitions wt ON wt.workflow_id = w.id AND wt.is_auto
 JOIN tasks t ON t.project_id = w.project_id AND t.state_id = wt.from_state_id
 WHERE w.id = sqlc.arg('workflow_id') AND t.deleted_at IS NULL;
+
+-- name: CountDefaultFollowersOutsideWorkflow :one
+-- Live tasks that follow the project's default workflow (no type, or a type with no
+-- workflow) whose state the given workflow does not use.
+SELECT COUNT(*)::int FROM tasks t
+LEFT JOIN task_types tt ON tt.id = t.task_type_id
+WHERE t.project_id = sqlc.arg('project_id') AND t.deleted_at IS NULL
+  AND tt.workflow_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM workflow_states ws
+      WHERE ws.workflow_id = sqlc.arg('workflow_id') AND ws.state_id = t.state_id
+  );

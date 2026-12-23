@@ -281,7 +281,7 @@ func (h *TaskHandler) GetWorkflowByID(c *echo.Context) error {
 // UpdateWorkflow renames a workflow and/or replaces its graph.
 //
 //	@Summary		Save a workflow
-//	@Description	Rename a workflow and/or replace its states, transitions and rules atomically. Leaving out states and transitions keeps the graph. Enforcement is unchanged.
+//	@Description	Rename a workflow and/or replace its states, transitions and rules atomically. A body without both states and transitions keeps the graph and only renames. Enforcement is unchanged.
 //	@Tags			Workflow
 //	@Accept			json
 //	@Produce		json
@@ -416,13 +416,14 @@ func (h *TaskHandler) SetWorkflowEnabledByID(c *echo.Context) error {
 // SetDefaultWorkflow makes a workflow the project's default.
 //
 //	@Summary		Set the default workflow
-//	@Description	Make a workflow the project's default: the one tasks of no type, or of a type with no workflow, follow. The old workflow endpoints act on it.
+//	@Description	Make a workflow the project's default: the one tasks of no type, or of a type with no workflow, follow. The old workflow endpoints act on it. Refused with 409 while the workflow is enabled and such tasks sit in states it does not use.
 //	@Tags			Workflow
 //	@Produce		json
 //	@Param			projectKey	path		string	true	"Project key"
 //	@Param			workflowId	path		string	true	"Workflow ID"
 //	@Success		200			{object}	WorkflowDetail
 //	@Failure		404			{object}	ErrorResponse
+//	@Failure		409			{object}	ErrorResponse
 //	@Security		BearerAuth
 //	@Router			/projects/{projectKey}/workflows/{workflowId}/default [put]
 func (h *TaskHandler) SetDefaultWorkflow(c *echo.Context) error {
@@ -453,6 +454,32 @@ func (h *TaskHandler) SetDefaultWorkflow(c *echo.Context) error {
 	}
 	if !found {
 		return workflowNotFound()
+	}
+	// Read after the locks, so enabled and is_default are current.
+	target, err := q.GetWorkflow(ctx, existing.ID)
+	if err != nil {
+		return fail
+	}
+	if target.IsDefault {
+		// Release the locks and the connection before reading through the pool.
+		tx.Rollback(ctx)
+		return h.respondWorkflow(c, http.StatusOK, target.ID)
+	}
+	// Tasks without a workflow of their own move to the new default; an enabled one
+	// must use every state they are in.
+	if target.Enabled {
+		n, err := q.CountDefaultFollowersOutsideWorkflow(ctx, store.CountDefaultFollowersOutsideWorkflowParams{
+			ProjectID: projectID, WorkflowID: target.ID,
+		})
+		if err != nil {
+			return fail
+		}
+		if n == 1 {
+			return echo.NewHTTPError(http.StatusConflict, fmt.Sprintf("1 task without a workflow of its own is in a state the %q workflow does not use", target.Name))
+		}
+		if n > 1 {
+			return echo.NewHTTPError(http.StatusConflict, fmt.Sprintf("%d tasks without a workflow of their own are in states the %q workflow does not use", n, target.Name))
+		}
 	}
 	// The partial unique index allows one default, so the old one goes first.
 	if err := q.ClearDefaultWorkflow(ctx, projectID); err != nil {

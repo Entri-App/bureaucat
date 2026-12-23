@@ -381,3 +381,69 @@ func TestWorkflowFromOtherProject404(t *testing.T) {
 		t.Fatalf("foreign workflow changed: %+v", d)
 	}
 }
+
+func TestSetDefaultGuard(t *testing.T) {
+	t.Parallel()
+	p := newProject(t)
+	s := stateIDs(t, p)
+
+	p.createWorkflow(t, "Story", linearGraph(s["Backlog"], s["Review"], s["Done"]))
+	var chore taskTypeBody
+	env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": "Chore"}, http.StatusCreated, &chore)
+	env.admin.createTask(t, p, map[string]any{"state_id": s["Review"].String()})
+	env.admin.createTask(t, p, map[string]any{"state_id": s["Review"].String(), "task_type_id": chore.ID.String()})
+
+	bug := p.createWorkflow(t, "Bug", linearGraph(s["Backlog"], s["Todo"], s["Done"]))
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/enabled", bug), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	expectError(t, env.admin, http.MethodPut, p.path("/workflows/%s/default", bug), nil, http.StatusConflict,
+		`2 tasks without a workflow of their own are in states the \"Bug\" workflow does not use`)
+	if w := findWorkflow(t, listWorkflows(t, env.admin, p), bug); w.IsDefault {
+		t.Fatal("refused swap still made Bug the default")
+	}
+
+	// A type with a workflow of its own keeps its tasks out of the count.
+	other := p.createWorkflow(t, "Other", linearGraph(s["Backlog"], s["Review"]))
+	env.admin.must(t, http.MethodPatch, p.path("/task-types/%s", chore.ID), map[string]any{"workflow_id": other}, http.StatusOK, nil)
+	expectError(t, env.admin, http.MethodPut, p.path("/workflows/%s/default", bug), nil, http.StatusConflict,
+		`1 task without a workflow of its own is in a state the \"Bug\" workflow does not use`)
+
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/enabled", bug), map[string]bool{"enabled": false}, http.StatusOK, nil)
+	env.admin.must(t, http.MethodPut, p.path("/workflows/%s/default", bug), nil, http.StatusOK, nil)
+}
+
+func TestTaskWithDeletedTypeIsRefused(t *testing.T) {
+	t.Parallel()
+	p := newProject(t)
+	// Tasks given a type while it is deleted get a 4xx, never a 500.
+	for round := 0; round < 5; round++ {
+		var tt taskTypeBody
+		env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": fmt.Sprintf("Doomed %d", round)}, http.StatusCreated, &tt)
+		target := env.admin.createTask(t, p, map[string]any{})
+		var wg sync.WaitGroup
+		check := func(what string, status int, res []byte, ok ...int) {
+			if !slices.Contains(ok, status) {
+				t.Errorf("%s: %d %s", what, status, res)
+			}
+		}
+		for i := 0; i < 10; i++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				status, res := env.admin.call(http.MethodPost, p.path("/tasks"), map[string]any{"title": "x", "task_type_id": tt.ID.String()})
+				check("create", status, res, http.StatusCreated, http.StatusBadRequest, http.StatusConflict)
+			}()
+			go func() {
+				defer wg.Done()
+				status, res := env.admin.call(http.MethodPatch, p.path("/tasks/%d", target.TaskNumber), map[string]any{"task_type_id": tt.ID.String()})
+				check("update", status, res, http.StatusOK, http.StatusBadRequest, http.StatusConflict)
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			status, res := env.admin.call(http.MethodDelete, p.path("/task-types/%s", tt.ID), nil)
+			check("delete type", status, res, http.StatusNoContent, http.StatusConflict)
+		}()
+		wg.Wait()
+	}
+}
