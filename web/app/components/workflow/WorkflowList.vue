@@ -73,7 +73,24 @@ const dialogName = ref("");
 const dialogCopyFrom = ref<string>(NO_COPY);
 const dialogSaving = ref(false);
 
+// The row's menu trigger, where focus goes back when the dialog closes.
+let menuTrigger: HTMLElement | null = null;
+
+// Runs a menu action once the menu has closed, so its focus trap and outside-pointer lock are gone
+// before a dialog or confirm() takes over.
+function fromMenu(w: WorkflowSummary, action: (w: WorkflowSummary) => unknown) {
+  menuTrigger = document.querySelector<HTMLElement>(`[data-workflow-actions="${w.id}"]`);
+  setTimeout(() => void action(w), 0);
+}
+
+function onDialogCloseAutoFocus(event: Event) {
+  if (!menuTrigger?.isConnected) return;
+  event.preventDefault();
+  menuTrigger.focus();
+}
+
 function openCreate() {
+  menuTrigger = null;
   dialogTarget.value = null;
   dialogName.value = "";
   dialogCopyFrom.value = NO_COPY;
@@ -202,22 +219,28 @@ async function remove(w: WorkflowSummary) {
         <Loader2 v-if="busyId === w.id" class="mt-1 size-4 shrink-0 animate-spin text-muted-foreground" />
         <DropdownMenu v-else>
           <DropdownMenuTrigger as-child>
-            <Button variant="ghost" size="icon" class="size-6 shrink-0" :aria-label="`Actions for ${w.name}`">
+            <Button
+              variant="ghost"
+              size="icon"
+              class="size-6 shrink-0"
+              :aria-label="`Actions for ${w.name}`"
+              :data-workflow-actions="w.id"
+            >
               <MoreHorizontal class="size-4" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" class="w-44">
-            <DropdownMenuItem class="gap-2" @click="openRename(w)">
+            <DropdownMenuItem class="gap-2" @select="fromMenu(w, openRename)">
               <Pencil class="size-3.5" />
               Rename
             </DropdownMenuItem>
             <template v-if="!w.is_default">
-              <DropdownMenuItem class="gap-2" @click="makeDefault(w)">
+              <DropdownMenuItem class="gap-2" @select="fromMenu(w, makeDefault)">
                 <Star class="size-3.5" />
                 Make default
               </DropdownMenuItem>
               <DropdownMenuSeparator />
-              <DropdownMenuItem class="gap-2 text-destructive focus:text-destructive" @click="remove(w)">
+              <DropdownMenuItem class="gap-2 text-destructive focus:text-destructive" @select="fromMenu(w, remove)">
                 <Trash2 class="size-3.5" />
                 Delete
               </DropdownMenuItem>
@@ -228,7 +251,7 @@ async function remove(w: WorkflowSummary) {
     </ul>
 
     <Dialog v-model:open="dialogOpen">
-      <DialogContent class="sm:max-w-md">
+      <DialogContent class="sm:max-w-md" @close-auto-focus="onDialogCloseAutoFocus">
         <DialogHeader>
           <DialogTitle>{{ dialogTarget ? "Rename workflow" : "New workflow" }}</DialogTitle>
           <DialogDescription v-if="!dialogTarget">
