@@ -924,3 +924,62 @@ func TestRequiredFieldsFollowTheTasksWorkflow(t *testing.T) {
 	// Created straight into that state, the on-enter action counts.
 	g.newTask(t, &g.bugType, "Todo")
 }
+
+func TestTypeChangeWithinSameWorkflowChecksTheMove(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	var epic taskTypeBody
+	env.admin.must(t, http.MethodPost, f.p.path("/task-types"), map[string]any{"name": "Epic", "workflow_id": f.story}, http.StatusCreated, &epic)
+
+	// Story and Epic both follow the Story workflow, which has no Todo→Done edge.
+	story := f.newTask(t, &f.storyType, "Todo")
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": epic.ID, "state_id": f.s["Done"]},
+		http.StatusUnprocessableEntity, `the \"Story\" workflow does not allow moving from \"Todo\" to \"Done\"`)
+	f.expectState(t, story.TaskNumber, "Todo")
+	if got := getTypedTask(t, env.admin, f.p, story.TaskNumber); got.TaskType == nil || got.TaskType.ID != f.storyType.ID {
+		t.Fatalf("refused type change still applied: %+v", got.TaskType)
+	}
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": epic.ID, "state_id": f.s["Review"]}, http.StatusOK)
+	f.expectState(t, story.TaskNumber, "Review")
+
+	// An untyped task and a type with no workflow of its own both follow the default.
+	env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s", f.def), linearGraph(f.s["Todo"], f.s["Review"], f.s["Done"]), http.StatusOK, nil)
+	env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s/enabled", f.def), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	var chore taskTypeBody
+	env.admin.must(t, http.MethodPost, f.p.path("/task-types"), map[string]any{"name": "Chore"}, http.StatusCreated, &chore)
+	untyped := f.newTask(t, nil, "Todo")
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", untyped.TaskNumber), map[string]any{"task_type_id": chore.ID, "state_id": f.s["Done"]},
+		http.StatusUnprocessableEntity, `the \"Default\" workflow does not allow moving from \"Todo\" to \"Done\"`)
+	f.expectState(t, untyped.TaskNumber, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", untyped.TaskNumber), map[string]any{"task_type_id": chore.ID, "state_id": f.s["Review"]}, http.StatusOK)
+	f.expectState(t, untyped.TaskNumber, "Review")
+}
+
+func TestTypeChangeWithinSameWorkflowSkipsRequiredFields(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	var epic taskTypeBody
+	env.admin.must(t, http.MethodPost, f.p.path("/task-types"), map[string]any{"name": "Epic", "workflow_id": f.story}, http.StatusCreated, &epic)
+	story := f.newTask(t, &f.storyType, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+
+	// Review starts requiring an assignee after the task got there.
+	env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s", f.story), map[string]any{
+		"states": []map[string]any{
+			{"state_id": f.s["Todo"], "is_entry": true},
+			{"state_id": f.s["Review"], "requires_assignee": true},
+			{"state_id": f.s["Done"]},
+		},
+		"transitions": []map[string]any{
+			{"from_state_id": f.s["Todo"], "to_state_id": f.s["Review"]},
+			{"from_state_id": f.s["Review"], "to_state_id": f.s["Done"]},
+		},
+	}, http.StatusOK, nil)
+
+	// The task stays in Review in the same workflow, so it is not moving anywhere.
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": epic.ID}, http.StatusOK)
+	f.expectState(t, story.TaskNumber, "Review")
+	if got := getTypedTask(t, env.admin, f.p, story.TaskNumber); got.TaskType == nil || got.TaskType.ID != epic.ID {
+		t.Fatalf("task_type after change = %+v", got.TaskType)
+	}
+}

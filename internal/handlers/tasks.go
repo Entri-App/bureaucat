@@ -1138,9 +1138,10 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	// wf is the workflow the task follows after this update. It is read only when the
 	// state or the type may change; it stays zero otherwise.
 	var wf workflow.Workflow
+	// sameWorkflow is set when a type change leaves the task in the workflow it follows.
+	sameWorkflow := false
 	switch {
 	case typeChanged:
-		// The task re-enters through the new type's workflow, so no transition is checked.
 		var typeID uuid.NullUUID
 		if req.TaskTypeID.Value != nil {
 			typeID = uuid.NullUUID{UUID: *req.TaskTypeID.Value, Valid: true}
@@ -1148,15 +1149,20 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		if wf, err = workflow.ForType(ctx, q, projectID, typeID); err != nil {
 			return workflowHTTPError(err)
 		}
-		// Staying in the same workflow keeps the state as it is.
 		oldWf, err := workflow.ForTask(ctx, q, oldTask.ID)
 		if err != nil {
 			return workflowHTTPError(err)
 		}
-		if oldWf.ID == uuid.Nil || oldWf.ID != wf.ID {
-			if err := workflow.CheckTypeChange(ctx, q, wf, newStateID); err != nil {
-				return workflowHTTPError(err)
-			}
+		sameWorkflow = oldWf.ID != uuid.Nil && oldWf.ID == wf.ID
+		if sameWorkflow {
+			// The task stays in its workflow: the state is kept, and a new one is a move in it.
+			err = workflow.CheckTransition(ctx, q, wf, oldTask.ID, oldTask.CreatedBy, oldTask.StateID, newStateID, userID)
+		} else {
+			// The task re-enters through the new type's workflow, so no transition is checked.
+			err = workflow.CheckTypeChange(ctx, q, wf, newStateID)
+		}
+		if err != nil {
+			return workflowHTTPError(err)
 		}
 	case stateID.Valid:
 		if wf, err = workflow.ForTask(ctx, q, oldTask.ID); err != nil {
@@ -1188,7 +1194,8 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	if effectiveStart != nil && effectiveDue != nil && effectiveDue.Before(*effectiveStart) {
 		return echo.NewHTTPError(http.StatusBadRequest, "due date cannot be before start date")
 	}
-	if stateChanged || typeChanged {
+	// A type change that keeps the workflow and the state does not move the task.
+	if stateChanged || (typeChanged && !sameWorkflow) {
 		// Check the task as it will be: this request may set the due date or estimate too.
 		has, err := workflow.CurrentTaskFields(ctx, q, oldTask.ID)
 		if err != nil {
