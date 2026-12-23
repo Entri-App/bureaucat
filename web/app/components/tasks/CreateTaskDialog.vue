@@ -125,6 +125,7 @@ const selectedTemplateId = ref("");
 const form = ref({
   title: "",
   description: "",
+  task_type_id: null as string | null,
   state_id: "",
   priority: 0,
   estimate: "" as string | number,
@@ -134,17 +135,24 @@ const form = ref({
   labels: [] as string[],
 });
 
-const { workflows, getWorkflow } = useWorkflow();
+const { workflowForTask } = useWorkflow();
+const { types, listTaskTypes } = useTaskTypes();
 watch(
   effectiveProjectKey,
   (key) => {
-    if (key) getWorkflow(key);
+    if (key) listTaskTypes(key);
   },
   { immediate: true }
 );
-// With the workflow engine on, new tasks may only start in entry states.
+const projectTypes = computed(() => types[effectiveProjectKey.value] ?? []);
+// With the workflow engine on, new tasks may only start in an entry state of
+// the workflow their type follows (the project default when untyped).
 const startStates = computed(() => {
-  const entry = entryStateIds(workflows[effectiveProjectKey.value]);
+  const key = effectiveProjectKey.value;
+  const wf = key
+    ? workflowForTask(key, { project_key: key, state_id: "", task_type_id: form.value.task_type_id }, projectTypes.value)
+    : undefined;
+  const entry = entryStateIds(wf);
   return entry ? effStates.value.filter((s) => entry.has(s.id)) : effStates.value;
 });
 const defaultState = computed(
@@ -155,6 +163,14 @@ watch(startStates, (list) => {
     form.value.state_id = defaultState.value?.id || "";
   }
 });
+// A new type starts the task in its workflow's first entry state; with no
+// workflow restricting it, the chosen state stays.
+watch(
+  () => form.value.task_type_id,
+  () => {
+    if (startStates.value !== effStates.value) form.value.state_id = defaultState.value?.id || "";
+  }
+);
 
 // Shares its key with the /tasks/new page so one unfinished task draft follows
 // the user between the two. Empty until a project is chosen (persistence off),
@@ -192,6 +208,7 @@ function resetForm() {
   form.value = {
     title: "",
     description: "",
+    task_type_id: null,
     state_id: defaultState.value?.id || "",
     priority: 0,
     estimate: "",
@@ -219,6 +236,7 @@ async function loadProjectMeta(key: string) {
   fetchedTemplates.value = t.data ?? [];
   metaLoading.value = false;
   // Reset project-dependent fields now that metadata is available.
+  form.value.task_type_id = null;
   form.value.state_id = defaultState.value?.id || "";
   form.value.assignees = [];
   form.value.labels = [];
@@ -385,6 +403,7 @@ async function handleSubmit() {
   const result = await createTask(effectiveProjectKey.value, {
     title: form.value.title,
     description: form.value.description || undefined,
+    task_type_id: form.value.task_type_id ?? undefined,
     state_id: form.value.state_id || undefined,
     priority: form.value.priority,
     estimate: estimate ?? undefined,
@@ -812,7 +831,17 @@ function removeLabel(labelId: string) {
             />
           </div>
 
-          <div class="grid grid-cols-2 gap-4 sm:grid-cols-3">
+          <div class="grid grid-cols-2 gap-4" :class="projectTypes.length ? 'sm:grid-cols-4' : 'sm:grid-cols-3'">
+            <div v-if="projectTypes.length" class="space-y-2">
+              <Label for="task_type">Type</Label>
+              <TaskTypeSelect
+                id="task_type"
+                v-model="form.task_type_id"
+                :types="projectTypes"
+                :disabled="loading"
+              />
+            </div>
+
             <div class="space-y-2">
               <Label for="state">State</Label>
               <Select v-model="form.state_id" :disabled="loading">

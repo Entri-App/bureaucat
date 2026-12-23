@@ -36,26 +36,46 @@ const updating = ref(false);
 
 const draggingTask = ref<Task | null>(null);
 provide("kanban-dragging-task", draggingTask);
-const { workflows, getWorkflow } = useWorkflow();
+const { workflowForTask } = useWorkflow();
+const { types, listTaskTypes } = useTaskTypes();
 const { user } = useAuth();
 watch(
   () => props.projectKey,
   (key) => {
-    if (key) getWorkflow(key);
+    if (key) listTaskTypes(key);
   },
   { immediate: true }
 );
 
-// The state a drop into columnId would set, honouring the project workflow.
+// The workflow a task follows: its type's, else the project default.
+function taskWorkflow(task: Task) {
+  return workflowForTask(props.projectKey, task, types[props.projectKey] ?? []);
+}
+
+// The state a drop into columnId would set, honouring the task's workflow.
 function dropTargetStateId(task: Task, columnId: string): string | undefined {
   const [kind, value] = columnId.split(":");
-  const allowed = allowedTargetStateIds(workflows[props.projectKey], task, user.value?.id);
+  const allowed = allowedTargetStateIds(taskWorkflow(task), task, user.value?.id);
   if (kind === "state") return !allowed || allowed.has(value) ? value : undefined;
   if (kind === "state_type") {
     return props.states.find((s) => s.state_type === value && (!allowed || allowed.has(s.id)))?.id;
   }
   return undefined;
 }
+
+// States the type workflows of the board's tasks use, so an empty column one of
+// them needs stays visible even when the default workflow skips it.
+const otherWorkflowStates = computed(() => {
+  const ids = new Set<string>();
+  const seen = new Set<string>();
+  for (const task of props.tasks) {
+    const wf = taskWorkflow(task);
+    if (!wf?.enabled || wf.is_default || seen.has(wf.id)) continue;
+    seen.add(wf.id);
+    for (const s of wf.states) ids.add(s.state_id);
+  }
+  return ids;
+});
 
 const workflowBlocked = computed(() => {
   const task = draggingTask.value;
@@ -92,7 +112,13 @@ const columns = computed<BoardColumn[]>(() => {
       const sorted = [...props.states].sort(
         (a, b) => STATE_TYPE_ORDER.indexOf(a.state_type) - STATE_TYPE_ORDER.indexOf(b.state_type)
       );
-      const flow = workflowBoardOrder(workflows[props.projectKey], sorted);
+      // Views can't filter by task type, so columns follow the default workflow.
+      const defaultWorkflow = workflowForTask(
+        props.projectKey,
+        { project_key: props.projectKey, state_id: "", task_type_id: null },
+        types[props.projectKey] ?? []
+      );
+      const flow = workflowBoardOrder(defaultWorkflow, sorted);
       const reachable = new Set(flow?.reachable);
       const byId = new Map(sorted.map((s) => [s.id, s]));
       const ordered = flow
@@ -107,7 +133,9 @@ const columns = computed<BoardColumn[]>(() => {
           auto: flow?.autoOnly.has(s.id),
           stateId: s.id,
         }))
-        .filter((c) => !flow || reachable.has(c.stateId) || c.tasks.length > 0);
+        .filter(
+          (c) => !flow || reachable.has(c.stateId) || otherWorkflowStates.value.has(c.stateId) || c.tasks.length > 0
+        );
     }
 
     case "priority": {
@@ -313,7 +341,8 @@ async function handleDrop(task: Task, fromColumnId: string, toColumnId: string) 
       case "state": {
         const targetId = dropTargetStateId(task, toColumnId);
         if (!targetId) {
-          toast.error("The project workflow doesn't allow this move");
+          const name = taskWorkflow(task)?.name;
+          toast.error(name ? `The "${name}" workflow doesn't allow this move` : "The workflow doesn't allow this move");
           return;
         }
         const res = await updateTask(props.projectKey, task.task_number, { state_id: targetId });

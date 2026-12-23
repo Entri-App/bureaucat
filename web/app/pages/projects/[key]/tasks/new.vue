@@ -48,6 +48,7 @@ const selectedTemplateId = ref("");
 const form = ref({
   title: "",
   description: "",
+  task_type_id: null as string | null,
   state_id: "",
   priority: 0,
   estimate: "" as string | number,
@@ -74,17 +75,22 @@ const descriptionDraft = useDraft(
   })
 );
 
-const { workflows, getWorkflow } = useWorkflow();
+const { workflowForTask } = useWorkflow();
+const { types, listTaskTypes } = useTaskTypes();
 watch(
   projectKey,
   (key) => {
-    if (key) getWorkflow(key);
+    if (key) listTaskTypes(key);
   },
   { immediate: true }
 );
-// With the workflow engine on, new tasks may only start in entry states.
+const projectTypes = computed(() => types[projectKey.value] ?? []);
+// With the workflow engine on, new tasks may only start in an entry state of
+// the workflow their type follows (the project default when untyped).
 const startStates = computed(() => {
-  const entry = entryStateIds(workflows[projectKey.value]);
+  const key = projectKey.value;
+  const wf = workflowForTask(key, { project_key: key, state_id: "", task_type_id: form.value.task_type_id }, projectTypes.value);
+  const entry = entryStateIds(wf);
   return entry ? states.value.filter((s) => entry.has(s.id)) : states.value;
 });
 const defaultState = computed(
@@ -95,6 +101,14 @@ watch(startStates, (list) => {
     form.value.state_id = defaultState.value?.id || "";
   }
 });
+// A new type starts the task in its workflow's first entry state; with no
+// workflow restricting it, the chosen state stays.
+watch(
+  () => form.value.task_type_id,
+  () => {
+    if (startStates.value !== states.value) form.value.state_id = defaultState.value?.id || "";
+  }
+);
 
 const isMember = computed(
   () => currentProject.value?.role === "admin" || currentProject.value?.role === "member"
@@ -160,6 +174,7 @@ async function handleSubmit() {
   const result = await createTask(projectKey.value, {
     title: form.value.title,
     description: form.value.description || undefined,
+    task_type_id: form.value.task_type_id ?? undefined,
     state_id: form.value.state_id || undefined,
     priority: form.value.priority,
     estimate: estimate ?? undefined,
@@ -382,8 +397,18 @@ onMounted(() => {
               />
             </div>
 
-            <!-- State, Priority & Estimate -->
-            <div class="grid grid-cols-2 gap-4 sm:grid-cols-3">
+            <!-- Type, State, Priority & Estimate -->
+            <div class="grid grid-cols-2 gap-4" :class="projectTypes.length ? 'sm:grid-cols-4' : 'sm:grid-cols-3'">
+              <div v-if="projectTypes.length" class="space-y-2">
+                <Label for="task_type">Type</Label>
+                <TaskTypeSelect
+                  id="task_type"
+                  v-model="form.task_type_id"
+                  :types="projectTypes"
+                  :disabled="loading"
+                />
+              </div>
+
               <div class="space-y-2">
                 <Label for="state">State</Label>
                 <Select v-model="form.state_id" :disabled="loading">

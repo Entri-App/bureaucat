@@ -11,18 +11,21 @@ const props = defineProps<{
   canEdit: boolean;
 }>();
 
-const { workflows, getWorkflow } = useWorkflow();
+const { workflowForTask } = useWorkflow();
+const { types, listTaskTypes } = useTaskTypes();
 const { user } = useAuth();
 watch(
   () => props.task.project_key,
   (key) => {
-    if (key) getWorkflow(key);
+    if (key) listTaskTypes(key);
   },
   { immediate: true }
 );
 
+// The task's own workflow: its type's, else the project default.
 const workflow = computed(() => {
-  const wf = workflows[props.task.project_key];
+  const key = props.task.project_key;
+  const wf = workflowForTask(key, props.task, types[key] ?? []);
   return wf?.enabled ? wf : null;
 });
 
