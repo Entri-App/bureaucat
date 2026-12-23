@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -199,7 +200,7 @@ func (f *projectFetcher) fetch(ctx context.Context, ap apiProject) error {
 	f.opts.logf("%s: fetching configuration", key)
 
 	var err error
-	if p.Statuses, err = f.statuses(ctx, key); err != nil {
+	if p.Statuses, p.IssueTypes, err = f.statuses(ctx, key); err != nil {
 		return fmt.Errorf("statuses: %w", err)
 	}
 	if p.Components, err = f.components(ctx, key); err != nil {
@@ -218,6 +219,7 @@ func (f *projectFetcher) fetch(ctx context.Context, ap apiProject) error {
 		p.Workflows = nil
 		f.opts.logf("%s: workflows unavailable, continuing without them: %v", key, err)
 	}
+	f.assignIssueTypes(ctx, p)
 
 	dir := filepath.Join(f.opts.OutDir, projectsDir, key)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -266,23 +268,132 @@ func (f *projectFetcher) fetch(ctx context.Context, ap apiProject) error {
 	return writeJSON(filepath.Join(dir, projectFileName), p)
 }
 
-func (f *projectFetcher) statuses(ctx context.Context, key string) ([]Status, error) {
+func (f *projectFetcher) statuses(ctx context.Context, key string) ([]Status, []IssueType, error) {
 	var types []apiIssueTypeStatuses
 	if err := f.c.getJSON(ctx, "/rest/api/3/project/"+url.PathEscape(key)+"/statuses", &types); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	seen := map[string]bool{}
 	var out []Status
+	var issueTypes []IssueType
 	for _, t := range types {
+		it := IssueType{ID: t.ID, Name: t.Name, Subtask: t.Subtask}
 		for _, s := range t.Statuses {
+			it.StatusIDs = append(it.StatusIDs, s.ID)
 			if seen[s.ID] {
 				continue
 			}
 			seen[s.ID] = true
 			out = append(out, Status{ID: s.ID, Name: s.Name, Category: s.StatusCategory.Key})
 		}
+		issueTypes = append(issueTypes, it)
 	}
-	return out, nil
+	return out, issueTypes, nil
+}
+
+// assignIssueTypes fills Workflow.IssueTypes with the names of the issue types using
+// each workflow. The primary source is the issue type usage endpoint, which needs the
+// Administer Jira permission; when Jira refuses it, a type is matched to the workflow
+// whose status set equals the type's own. A type matching zero or several workflows
+// gets none. Failures leave IssueTypes empty rather than failing the import.
+func (f *projectFetcher) assignIssueTypes(ctx context.Context, p *Project) {
+	if len(p.Workflows) == 0 {
+		return
+	}
+	names := map[string]string{}
+	for _, it := range p.IssueTypes {
+		names[it.ID] = it.Name
+	}
+	useFallback := false
+	for i := range p.Workflows {
+		wf := &p.Workflows[i]
+		if wf.ID == "" {
+			continue
+		}
+		ids, err := f.workflowIssueTypes(ctx, wf.ID, p.ID)
+		if err != nil {
+			var se *statusError
+			if errors.As(err, &se) && (se.Status == http.StatusUnauthorized || se.Status == http.StatusForbidden) {
+				f.opts.logf("%s: issue type usage unavailable, matching issue types to workflows by status set: %v", p.Key, err)
+				useFallback = true
+				break
+			}
+			f.opts.logf("%s: issue types of workflow %s unavailable, continuing without them: %v", p.Key, wf.Name, err)
+			continue
+		}
+		for _, id := range ids {
+			if n, ok := names[id]; ok {
+				wf.IssueTypes = append(wf.IssueTypes, n)
+			}
+		}
+		sort.Strings(wf.IssueTypes)
+	}
+	if !useFallback {
+		return
+	}
+	for i := range p.Workflows {
+		p.Workflows[i].IssueTypes = nil
+	}
+	for _, it := range p.IssueTypes {
+		match := -1
+		count := 0
+		for i, wf := range p.Workflows {
+			if sameSet(wf.StatusIDs, it.StatusIDs) {
+				match = i
+				count++
+			}
+		}
+		if count == 1 {
+			p.Workflows[match].IssueTypes = append(p.Workflows[match].IssueTypes, it.Name)
+		}
+	}
+	for i := range p.Workflows {
+		sort.Strings(p.Workflows[i].IssueTypes)
+	}
+}
+
+// workflowIssueTypes pages through the ids of the issue types of a project that use a workflow.
+func (f *projectFetcher) workflowIssueTypes(ctx context.Context, workflowID, projectID string) ([]string, error) {
+	var out []string
+	token := ""
+	for {
+		q := url.Values{"maxResults": {"50"}}
+		if token != "" {
+			q.Set("nextPageToken", token)
+		}
+		var page apiIssueTypeUsagePage
+		path := "/rest/api/3/workflow/" + url.PathEscape(workflowID) + "/project/" + url.PathEscape(projectID) + "/issueTypeUsages?" + q.Encode()
+		if err := f.c.getJSON(ctx, path, &page); err != nil {
+			return nil, err
+		}
+		for _, v := range page.IssueTypes.Values {
+			out = append(out, v.ID)
+		}
+		token = page.IssueTypes.NextPageToken
+		if token == "" || len(page.IssueTypes.Values) == 0 {
+			return out, nil
+		}
+	}
+}
+
+func sameSet(a, b []string) bool {
+	set := map[string]bool{}
+	for _, s := range a {
+		set[s] = true
+	}
+	other := map[string]bool{}
+	for _, s := range b {
+		other[s] = true
+	}
+	if len(set) != len(other) {
+		return false
+	}
+	for s := range set {
+		if !other[s] {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *projectFetcher) components(ctx context.Context, key string) ([]string, error) {

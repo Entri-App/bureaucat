@@ -83,6 +83,9 @@ type apiProject struct {
 }
 
 type apiIssueTypeStatuses struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Subtask  bool   `json:"subtask"`
 	Statuses []struct {
 		ID             string `json:"id"`
 		Name           string `json:"name"`
@@ -298,6 +301,7 @@ type apiWorkflowPage struct {
 }
 
 type apiWorkflow struct {
+	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Statuses []struct {
 		StatusReference string `json:"statusReference"`
@@ -324,4 +328,14 @@ type apiRule struct {
 type apiRuleGroup struct {
 	Conditions      []apiRule      `json:"conditions"`
 	ConditionGroups []apiRuleGroup `json:"conditionGroups"`
+}
+
+// apiIssueTypeUsagePage is a page of GET /rest/api/3/workflow/{workflowId}/project/{projectId}/issueTypeUsages.
+type apiIssueTypeUsagePage struct {
+	IssueTypes struct {
+		NextPageToken string `json:"nextPageToken"`
+		Values        []struct {
+			ID string `json:"id"`
+		} `json:"values"`
+	} `json:"issueTypes"`
 }

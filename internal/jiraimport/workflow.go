@@ -29,7 +29,7 @@ func convertWorkflows(page apiWorkflowPage) []Workflow {
 
 	out := make([]Workflow, 0, len(page.Values))
 	for _, w := range page.Values {
-		wf := Workflow{Name: w.Name}
+		wf := Workflow{ID: w.ID, Name: w.Name}
 		for _, s := range w.Statuses {
 			wf.StatusIDs = append(wf.StatusIDs, id(s.StatusReference))
 		}

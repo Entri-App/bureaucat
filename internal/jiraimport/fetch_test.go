@@ -23,6 +23,11 @@ type fakeJira struct {
 	srv        *httptest.Server
 	searches   atomic.Int32
 	rateLimits atomic.Int32 // remaining 429 answers before the first search succeeds
+	// usageStatus, when set, is the HTTP status of the issue type usage endpoint.
+	usageStatus int
+	usageCalls  atomic.Int32
+	// extraType adds an Epic whose statuses match no workflow.
+	extraType bool
 }
 
 func newFakeJira(t *testing.T) *fakeJira {
@@ -56,10 +61,17 @@ func newFakeJira(t *testing.T) *fakeJira {
 		st := func(id, name, cat string) map[string]any {
 			return map[string]any{"id": id, "name": name, "statusCategory": map[string]any{"key": cat}}
 		}
-		reply(w, []any{
-			map[string]any{"statuses": []any{st("10", "To Do", "new"), st("11", "In Progress", "indeterminate"), st("12", "Done", "done")}},
-			map[string]any{"statuses": []any{st("10", "To Do", "new"), st("13", "Won't Fix", "done")}},
-		})
+		main := []any{st("10", "To Do", "new"), st("11", "In Progress", "indeterminate"), st("12", "Done", "done")}
+		bugs := []any{st("10", "To Do", "new"), st("13", "Won't Fix", "done")}
+		types := []any{
+			map[string]any{"id": "1", "name": "Story", "subtask": false, "statuses": main},
+			map[string]any{"id": "2", "name": "Task", "subtask": false, "statuses": main},
+			map[string]any{"id": "3", "name": "Bug", "subtask": false, "statuses": bugs},
+		}
+		if f.extraType {
+			types = append(types, map[string]any{"id": "4", "name": "Epic", "subtask": false, "statuses": []any{st("10", "To Do", "new"), st("12", "Done", "done")}})
+		}
+		reply(w, types)
 	})
 	mux.HandleFunc("GET /rest/api/3/project/ENG/components", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, []any{map[string]any{"name": "API"}})
@@ -119,17 +131,46 @@ func newFakeJira(t *testing.T) *fakeJira {
 			statuses = append(statuses, map[string]any{"id": id, "statusReference": "ref-" + id})
 		}
 		reply(w, map[string]any{"isLast": true, "statuses": statuses, "values": []any{
-			map[string]any{"name": "Main", "statuses": ref("10", "11", "12"), "transitions": []any{
+			map[string]any{"id": "wf-main", "name": "Main", "statuses": ref("10", "11", "12"), "transitions": []any{
 				tr("Create", "INITIAL", "10", []any{map[string]any{"fromStatusReference": nil}}, permission),
 				tr("Start", "GLOBAL", "11", []any{}, required),
 				tr("Finish", "DIRECTED", "12", from("11")),
 				tr("Orphan", "DIRECTED", "12", []any{}),
 			}},
-			map[string]any{"name": "Bugs", "statuses": ref("10", "13"), "transitions": []any{
+			map[string]any{"id": "wf-bugs", "name": "Bugs", "statuses": ref("10", "13"), "transitions": []any{
 				tr("Create", "INITIAL", "10", []any{}),
 				tr("Won't Fix", "GLOBAL", "13", nil),
 			}},
 		}})
+	})
+	// Which issue types use each workflow; Main's list comes in two pages.
+	mux.HandleFunc("GET /rest/api/3/workflow/{wf}/project/{pid}/issueTypeUsages", func(w http.ResponseWriter, r *http.Request) {
+		f.usageCalls.Add(1)
+		if f.usageStatus != 0 {
+			http.Error(w, "forbidden", f.usageStatus)
+			return
+		}
+		if r.PathValue("pid") != "1" {
+			http.Error(w, "unexpected project", http.StatusBadRequest)
+			return
+		}
+		ids := func(token string, ids ...string) map[string]any {
+			var vals []any
+			for _, id := range ids {
+				vals = append(vals, map[string]any{"id": id})
+			}
+			return map[string]any{"projectId": "1", "workflowId": r.PathValue("wf"), "issueTypes": map[string]any{"nextPageToken": token, "values": vals}}
+		}
+		switch {
+		case r.PathValue("wf") == "wf-main" && r.URL.Query().Get("nextPageToken") == "":
+			reply(w, ids("page2", "1"))
+		case r.PathValue("wf") == "wf-main" && r.URL.Query().Get("nextPageToken") == "page2":
+			reply(w, ids("", "2"))
+		case r.PathValue("wf") == "wf-bugs":
+			reply(w, ids("", "3"))
+		default:
+			http.Error(w, "unexpected workflow", http.StatusNotFound)
+		}
 	})
 	mux.HandleFunc("GET /rest/agile/1.0/board/7/sprint", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, map[string]any{"isLast": true, "values": []any{
@@ -278,6 +319,32 @@ func testClient(t *testing.T, f *fakeJira) *Client {
 	return c
 }
 
+func TestFetchFallsBackToStatusSets(t *testing.T) {
+	f := newFakeJira(t)
+	f.usageStatus = http.StatusForbidden
+	f.extraType = true
+	dir := t.TempDir()
+	if _, err := Fetch(context.Background(), testClient(t, f), FetchOptions{OutDir: dir, Projects: []string{"eng"}}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := readProject(dir, "ENG")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.usageCalls.Load() != 1 {
+		t.Fatalf("usage endpoint called %d times, want once before giving up", f.usageCalls.Load())
+	}
+	if got := strings.Join(p.Workflows[0].IssueTypes, ","); got != "Story,Task" {
+		t.Fatalf("main issue types = %q", got)
+	}
+	if got := strings.Join(p.Workflows[1].IssueTypes, ","); got != "Bug" {
+		t.Fatalf("bugs issue types = %q (Epic matches no workflow)", got)
+	}
+	if len(p.IssueTypes) != 4 {
+		t.Fatalf("project issue types = %+v", p.IssueTypes)
+	}
+}
+
 func TestFetchWritesSnapshot(t *testing.T) {
 	f := newFakeJira(t)
 	dir := t.TempDir()
@@ -310,6 +377,15 @@ func TestFetchWritesSnapshot(t *testing.T) {
 	}
 	if len(p.Workflows) != 2 || p.Workflows[0].Name != "Main" || strings.Join(p.Workflows[0].StatusIDs, ",") != "10,11,12" {
 		t.Fatalf("workflows = %+v", p.Workflows)
+	}
+	if got := strings.Join(p.Workflows[0].IssueTypes, ","); got != "Story,Task" || p.Workflows[0].ID != "wf-main" {
+		t.Fatalf("main issue types = %q, id %q", got, p.Workflows[0].ID)
+	}
+	if got := strings.Join(p.Workflows[1].IssueTypes, ","); got != "Bug" {
+		t.Fatalf("bugs issue types = %q", got)
+	}
+	if len(p.IssueTypes) != 3 || p.IssueTypes[0].Name != "Story" || p.IssueTypes[0].ID != "1" || strings.Join(p.IssueTypes[2].StatusIDs, ",") != "10,13" {
+		t.Fatalf("project issue types = %+v", p.IssueTypes)
 	}
 	main := p.Workflows[0].Transitions
 	if len(main) != 3 || !main[0].Initial || main[0].ToID != "10" || len(main[0].Rules) != 0 {

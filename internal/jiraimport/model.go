@@ -64,10 +64,12 @@ type Project struct {
 	Versions    []Version `json:"versions"`
 	Components  []string  `json:"components"`
 	// Workflows are the Jira workflows the project's issue types use; nil when Jira would not list them.
-	Workflows  []Workflow `json:"workflows,omitempty"`
-	IssueCount int        `json:"issue_count"`
-	FetchedAt  time.Time  `json:"fetched_at"`
-	Complete   bool       `json:"complete"` // false until every issue and attachment is saved
+	Workflows []Workflow `json:"workflows,omitempty"`
+	// IssueTypes are the project's issue types with the statuses each one allows.
+	IssueTypes []IssueType `json:"issue_types,omitempty"`
+	IssueCount int         `json:"issue_count"`
+	FetchedAt  time.Time   `json:"fetched_at"`
+	Complete   bool        `json:"complete"` // false until every issue and attachment is saved
 }
 
 // Status is a Jira status available in a project.
@@ -87,9 +89,21 @@ type Board struct {
 	FilterJQL string `json:"filter_jql,omitempty"`
 }
 
+// IssueType is a Jira issue type of a project, with the ids of the statuses it can be in.
+type IssueType struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Subtask   bool     `json:"subtask,omitempty"`
+	Level     int      `json:"level,omitempty"` // 0 when the statuses endpoint gives no hierarchy
+	StatusIDs []string `json:"status_ids"`
+}
+
 // Workflow is a Jira workflow: its statuses and the transitions between them.
 type Workflow struct {
-	Name        string       `json:"name"`
+	ID   string `json:"id,omitempty"`
+	Name string `json:"name"`
+	// IssueTypes are the names of the project's issue types that use this workflow, sorted.
+	IssueTypes  []string     `json:"issue_types,omitempty"`
 	StatusIDs   []string     `json:"status_ids"`
 	Transitions []Transition `json:"transitions"`
 }
