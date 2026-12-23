@@ -286,6 +286,9 @@ type Querier interface {
 	GetTaskType(ctx context.Context, id uuid.UUID) (TaskType, error)
 	GetTaskTypeByName(ctx context.Context, arg GetTaskTypeByNameParams) (TaskType, error)
 	GetTaskTypeForUpdate(ctx context.Context, id uuid.UUID) (TaskType, error)
+	// The workflow a task follows: its type's, else the project's default. No row when
+	// there is none.
+	GetTaskWorkflow(ctx context.Context, taskID uuid.UUID) (GetTaskWorkflowRow, error)
 	GetUploadByID(ctx context.Context, id uuid.UUID) (Upload, error)
 	GetUserByEmail(ctx context.Context, email string) (GetUserByEmailRow, error)
 	GetUserByEmailOrUsername(ctx context.Context, email string) (GetUserByEmailOrUsernameRow, error)
@@ -404,7 +407,7 @@ type Querier interface {
 	// Tasks parented elsewhere ARE included (they can be re-parented) and flagged
 	// via has_parent so the UI can warn.
 	ListSubtaskCandidates(ctx context.Context, arg ListSubtaskCandidatesParams) ([]ListSubtaskCandidatesRow, error)
-	// Child ids + number/state of a task, used to cascade and log a cross-project move.
+	// Child ids + number/state/type of a task, used to cascade and log a cross-project move.
 	ListSubtaskIDsForMove(ctx context.Context, parentID uuid.UUID) ([]ListSubtaskIDsForMoveRow, error)
 	// Direct children of a task, in task-number order. Used on the parent's detail page.
 	ListSubtasks(ctx context.Context, parentID uuid.UUID) ([]ListSubtasksRow, error)
@@ -442,7 +445,8 @@ type Querier interface {
 	// ==================== TASK TYPES ====================
 	ListTaskTypes(ctx context.Context, projectID uuid.UUID) ([]ListTaskTypesRow, error)
 	ListTaskTypesForTasks(ctx context.Context, taskIds []uuid.UUID) ([]ListTaskTypesForTasksRow, error)
-	// Tasks parked in the source state of one of the workflow's automatic transitions.
+	// Tasks that follow the workflow and are parked in the source state of one of its
+	// automatic transitions.
 	ListTasksInAutoTransitionStates(ctx context.Context, workflowID uuid.UUID) ([]ListTasksInAutoTransitionStatesRow, error)
 	ListTransitionMoverIDs(ctx context.Context, transitionID uuid.UUID) ([]uuid.UUID, error)
 	ListTransitionRequiredStateIDs(ctx context.Context, transitionID uuid.UUID) ([]uuid.UUID, error)
@@ -503,8 +507,9 @@ type Querier interface {
 	// Members missing from the destination workspace are added to it when
 	// add_members is true, otherwise dropped from the project.
 	MoveProjectToWorkspace(ctx context.Context, arg MoveProjectToWorkspaceParams) (Project, error)
-	// Move a task to a different project, assigning a new project-local task number
-	// and state. Cycle/module links and labels are handled separately by the caller.
+	// Move a task to a different project, assigning a new project-local task number,
+	// state and type (one of the target project's, or NULL). Cycle/module links and
+	// labels are handled separately by the caller.
 	MoveTask(ctx context.Context, arg MoveTaskParams) (MoveTaskRow, error)
 	PagesCreatedPerDay(ctx context.Context, arg PagesCreatedPerDayParams) ([]PagesCreatedPerDayRow, error)
 	// Whether any connection in the project's workspace covers the project.
@@ -544,6 +549,9 @@ type Querier interface {
 	ResolveAssistantAction(ctx context.Context, arg ResolveAssistantActionParams) (AssistantAction, error)
 	// Tasks named by "KEY-NUM" refs in projects the connection covers.
 	ResolveGitTaskRefs(ctx context.Context, arg ResolveGitTaskRefsParams) ([]ResolveGitTaskRefsRow, error)
+	// The workflow a task of the given type (NULL: no type) in the project follows: the
+	// type's, else the project's default. No row when there is none.
+	ResolveWorkflow(ctx context.Context, arg ResolveWorkflowParams) (ResolveWorkflowRow, error)
 	RestoreProject(ctx context.Context, id uuid.UUID) error
 	RestoreTaskPullRequestByURL(ctx context.Context, arg RestoreTaskPullRequestByURLParams) (int64, error)
 	RevokeAllUserRefreshTokens(ctx context.Context, userID uuid.UUID) error

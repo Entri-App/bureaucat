@@ -2312,7 +2312,7 @@ func (q *Queries) ListSubtaskCandidates(ctx context.Context, arg ListSubtaskCand
 }
 
 const listSubtaskIDsForMove = `-- name: ListSubtaskIDsForMove :many
-SELECT t.id, t.task_number, t.state_id, ps.name as state_name
+SELECT t.id, t.task_number, t.state_id, ps.name as state_name, t.task_type_id
 FROM tasks t
 JOIN project_states ps ON t.state_id = ps.id
 WHERE t.parent_task_id = $1::uuid AND t.deleted_at IS NULL
@@ -2320,13 +2320,14 @@ ORDER BY t.task_number ASC
 `
 
 type ListSubtaskIDsForMoveRow struct {
-	ID         uuid.UUID `json:"id"`
-	TaskNumber int32     `json:"task_number"`
-	StateID    uuid.UUID `json:"state_id"`
-	StateName  string    `json:"state_name"`
+	ID         uuid.UUID   `json:"id"`
+	TaskNumber int32       `json:"task_number"`
+	StateID    uuid.UUID   `json:"state_id"`
+	StateName  string      `json:"state_name"`
+	TaskTypeID pgtype.UUID `json:"task_type_id"`
 }
 
-// Child ids + number/state of a task, used to cascade and log a cross-project move.
+// Child ids + number/state/type of a task, used to cascade and log a cross-project move.
 func (q *Queries) ListSubtaskIDsForMove(ctx context.Context, parentID uuid.UUID) ([]ListSubtaskIDsForMoveRow, error) {
 	rows, err := q.db.Query(ctx, listSubtaskIDsForMove, parentID)
 	if err != nil {
@@ -2341,6 +2342,7 @@ func (q *Queries) ListSubtaskIDsForMove(ctx context.Context, parentID uuid.UUID)
 			&i.TaskNumber,
 			&i.StateID,
 			&i.StateName,
+			&i.TaskTypeID,
 		); err != nil {
 			return nil, err
 		}
@@ -3261,17 +3263,18 @@ UPDATE tasks
 SET project_id = $1,
     task_number = $2,
     state_id = $3,
-    task_type_id = NULL,
+    task_type_id = $4::uuid,
     updated_at = NOW()
-WHERE id = $4 AND deleted_at IS NULL
+WHERE id = $5 AND deleted_at IS NULL
 RETURNING id, project_id, task_number, title, description, state_id, priority, created_by, start_date, due_date, parent_task_id, created_at, updated_at, deleted_at, estimate
 `
 
 type MoveTaskParams struct {
-	ProjectID  uuid.UUID `json:"project_id"`
-	TaskNumber int32     `json:"task_number"`
-	StateID    uuid.UUID `json:"state_id"`
-	ID         uuid.UUID `json:"id"`
+	ProjectID  uuid.UUID   `json:"project_id"`
+	TaskNumber int32       `json:"task_number"`
+	StateID    uuid.UUID   `json:"state_id"`
+	TaskTypeID pgtype.UUID `json:"task_type_id"`
+	ID         uuid.UUID   `json:"id"`
 }
 
 type MoveTaskRow struct {
@@ -3292,13 +3295,15 @@ type MoveTaskRow struct {
 	Estimate     pgtype.Int4        `json:"estimate"`
 }
 
-// Move a task to a different project, assigning a new project-local task number
-// and state. Cycle/module links and labels are handled separately by the caller.
+// Move a task to a different project, assigning a new project-local task number,
+// state and type (one of the target project's, or NULL). Cycle/module links and
+// labels are handled separately by the caller.
 func (q *Queries) MoveTask(ctx context.Context, arg MoveTaskParams) (MoveTaskRow, error) {
 	row := q.db.QueryRow(ctx, moveTask,
 		arg.ProjectID,
 		arg.TaskNumber,
 		arg.StateID,
+		arg.TaskTypeID,
 		arg.ID,
 	)
 	var i MoveTaskRow

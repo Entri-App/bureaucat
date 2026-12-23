@@ -350,7 +350,7 @@ func (h *TaskHandler) gitAutoClose(ctx context.Context, taskID uuid.UUID, baseUR
 	if err != nil || locked.ID != taskID || isClosedStateType(locked.StateType) {
 		return
 	}
-	wf, err := workflow.Default(ctx, q, task.ProjectID)
+	wf, err := workflow.ForTask(ctx, q, taskID)
 	if err == nil {
 		err = workflow.CheckTransition(ctx, q, wf, taskID, locked.CreatedBy, locked.StateID, target, uuid.Nil)
 	}

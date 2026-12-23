@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"bureaucat/internal/store"
 )
@@ -48,6 +49,36 @@ func Default(ctx context.Context, q store.Querier, projectID uuid.UUID) (Workflo
 	return Workflow{ID: w.ID, Name: w.Name, Enabled: w.Enabled}, nil
 }
 
+// ForTask returns the workflow the task follows: its type's, else the project's
+// default; the zero Workflow when there is none. Inside a transaction pass the
+// transaction's querier.
+func ForTask(ctx context.Context, q store.Querier, taskID uuid.UUID) (Workflow, error) {
+	w, err := q.GetTaskWorkflow(ctx, taskID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Workflow{}, nil
+	}
+	if err != nil {
+		return Workflow{}, err
+	}
+	return Workflow{ID: w.ID, Name: w.Name, Enabled: w.Enabled}, nil
+}
+
+// ForType returns the workflow a task of typeID (invalid: no type) in the project
+// follows: the type's, else the project's default; the zero Workflow when there is none.
+func ForType(ctx context.Context, q store.Querier, projectID uuid.UUID, typeID uuid.NullUUID) (Workflow, error) {
+	w, err := q.ResolveWorkflow(ctx, store.ResolveWorkflowParams{
+		ProjectID:  projectID,
+		TaskTypeID: pgtype.UUID{Bytes: typeID.UUID, Valid: typeID.Valid},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Workflow{}, nil
+	}
+	if err != nil {
+		return Workflow{}, err
+	}
+	return Workflow{ID: w.ID, Name: w.Name, Enabled: w.Enabled}, nil
+}
+
 // CheckTransition verifies actorID may move the task from fromID to toID.
 func CheckTransition(ctx context.Context, q store.Querier, wf Workflow, taskID, createdBy, fromID, toID, actorID uuid.UUID) error {
 	if fromID == toID || wf.ID == uuid.Nil || !wf.Enabled {
@@ -65,7 +96,7 @@ func CheckTransition(ctx context.Context, q store.Querier, wf Workflow, taskID, 
 		return err
 	}
 	if tr.IsAuto {
-		return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("tasks move from %q to %q automatically once the required states have been visited", from.Name, to.Name)}
+		return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("the %q workflow moves tasks from %q to %q automatically once the required states have been visited", wf.Name, from.Name, to.Name)}
 	}
 
 	movers, err := q.ListTransitionMoverIDs(ctx, tr.ID)
@@ -109,6 +140,25 @@ func CheckEntry(ctx context.Context, q store.Querier, wf Workflow, stateID uuid.
 	}
 	st, _ := q.GetProjectStateByID(ctx, stateID)
 	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("the %q workflow does not allow new tasks to start in %q", wf.Name, st.Name)}
+}
+
+// CheckTypeChange verifies a task whose type changes may follow wf, the new type's
+// workflow, from stateID: wf must use the state, and when the same change picks the
+// state (picked) it must be one of wf's start states. The task re-enters there, so
+// no transition is checked.
+func CheckTypeChange(ctx context.Context, q store.Querier, wf Workflow, stateID uuid.UUID, picked bool) error {
+	if wf.ID == uuid.Nil || !wf.Enabled {
+		return nil
+	}
+	ws, err := q.GetWorkflowState(ctx, store.GetWorkflowStateParams{WorkflowID: wf.ID, StateID: stateID})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil && (!picked || ws.IsEntry) {
+		return nil
+	}
+	st, _ := q.GetProjectStateByID(ctx, stateID)
+	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf("the %q workflow does not use the state %q; pick one of its start states", wf.Name, st.Name)}
 }
 
 // TaskFields describes the fields a state can require, as the task will have them

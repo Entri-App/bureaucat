@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -505,4 +506,302 @@ func TestRemapRacesDefaultSwap(t *testing.T) {
 		}
 		wg.Wait()
 	}
+}
+
+// typedFixture is a project with Story and Bug types, each mapped to an enabled
+// workflow of its own, and an unconfigured default workflow.
+type typedFixture struct {
+	p                  project
+	s                  map[string]uuid.UUID
+	def, story, bug    uuid.UUID
+	storyType, bugType taskTypeBody
+}
+
+// storyGraph is Todo→Review→Done, starting in Todo.
+func storyGraph(s map[string]uuid.UUID) map[string]any {
+	return linearGraph(s["Todo"], s["Review"], s["Done"])
+}
+
+// bugGraph is Todo→Done, starting in Todo; Done requires a due date.
+func bugGraph(s map[string]uuid.UUID) map[string]any {
+	return map[string]any{
+		"states": []map[string]any{
+			{"state_id": s["Todo"], "is_entry": true},
+			{"state_id": s["Done"], "requires_due_date": true},
+		},
+		"transitions": []map[string]any{{"from_state_id": s["Todo"], "to_state_id": s["Done"]}},
+	}
+}
+
+// newTypedFixture builds the fixture; nil graphs take storyGraph and bugGraph.
+func newTypedFixture(t *testing.T, story, bug func(map[string]uuid.UUID) map[string]any) typedFixture {
+	t.Helper()
+	if story == nil {
+		story = storyGraph
+	}
+	if bug == nil {
+		bug = bugGraph
+	}
+	f := typedFixture{p: newProject(t)}
+	f.s = stateIDs(t, f.p)
+	// The first workflow becomes the default; it stays unconfigured.
+	f.def = f.p.createWorkflow(t, "Default", nil)
+	f.story = f.p.createWorkflow(t, "Story", story(f.s))
+	f.bug = f.p.createWorkflow(t, "Bug", bug(f.s))
+	for _, id := range []uuid.UUID{f.story, f.bug} {
+		env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s/enabled", id), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	}
+	env.admin.must(t, http.MethodPost, f.p.path("/task-types"), map[string]any{"name": "Story"}, http.StatusCreated, &f.storyType)
+	env.admin.must(t, http.MethodPost, f.p.path("/task-types"), map[string]any{"name": "Bug"}, http.StatusCreated, &f.bugType)
+	env.admin.must(t, http.MethodPatch, f.p.path("/task-types/%s", f.storyType.ID), map[string]any{"workflow_id": f.story}, http.StatusOK, nil)
+	env.admin.must(t, http.MethodPatch, f.p.path("/task-types/%s", f.bugType.ID), map[string]any{"workflow_id": f.bug}, http.StatusOK, nil)
+	return f
+}
+
+// newTask creates a task of the given type (nil: untyped) in state.
+func (f typedFixture) newTask(t *testing.T, tt *taskTypeBody, state string) task {
+	t.Helper()
+	body := map[string]any{"state_id": f.s[state].String()}
+	if tt != nil {
+		body["task_type_id"] = tt.ID.String()
+	}
+	return env.admin.createTask(t, f.p, body)
+}
+
+func (f typedFixture) expectState(t *testing.T, num int, state string) {
+	t.Helper()
+	if got := env.admin.getTask(t, f.p, num); got.StateID != f.s[state] {
+		t.Fatalf("task %d in %q, want %q", num, got.StateName, state)
+	}
+}
+
+func TestTaskFollowsItsTypesWorkflow(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	story := f.newTask(t, &f.storyType, "Todo")
+	bug := f.newTask(t, &f.bugType, "Todo")
+
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Done"]},
+		http.StatusUnprocessableEntity, `\"Story\"`)
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", bug.TaskNumber), map[string]any{"state_id": f.s["Done"], "due_date": time.Now().Add(72 * time.Hour)}, http.StatusOK)
+	f.expectState(t, story.TaskNumber, "Todo")
+	f.expectState(t, bug.TaskNumber, "Done")
+}
+
+func TestRulesComeFromTheTasksOwnWorkflow(t *testing.T) {
+	t.Parallel()
+	// Both workflows reach Done; only the Bug workflow requires a due date there.
+	f := newTypedFixture(t, nil, nil)
+	story := f.newTask(t, &f.storyType, "Todo")
+	bug := f.newTask(t, &f.bugType, "Todo")
+
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Done"]}, http.StatusOK)
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", bug.TaskNumber), map[string]any{"state_id": f.s["Done"]},
+		http.StatusUnprocessableEntity, "add a due date")
+	f.expectState(t, story.TaskNumber, "Done")
+	f.expectState(t, bug.TaskNumber, "Todo")
+}
+
+func TestAutoEdgeFiresOnlyForItsWorkflow(t *testing.T) {
+	t.Parallel()
+	// The Bug workflow uses Review too, with a manual edge out of it.
+	f := newTypedFixture(t, nil, func(s map[string]uuid.UUID) map[string]any {
+		return linearGraph(s["Todo"], s["Review"], s["Done"])
+	})
+	story := f.newTask(t, &f.storyType, "Todo")
+	bug := f.newTask(t, &f.bugType, "Todo")
+	for _, tk := range []task{story, bug} {
+		env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", tk.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	}
+
+	// Saving an automatic Review→Done edge in Story catches up Story tasks only.
+	env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s", f.story), map[string]any{
+		"states": []map[string]any{
+			{"state_id": f.s["Todo"], "is_entry": true},
+			{"state_id": f.s["Review"]},
+			{"state_id": f.s["Done"]},
+		},
+		"transitions": []map[string]any{
+			{"from_state_id": f.s["Todo"], "to_state_id": f.s["Review"]},
+			{"from_state_id": f.s["Review"], "to_state_id": f.s["Done"], "is_auto": true, "required_state_ids": []uuid.UUID{f.s["Todo"], f.s["Review"]}},
+		},
+	}, http.StatusOK, nil)
+	f.expectState(t, story.TaskNumber, "Done")
+	f.expectState(t, bug.TaskNumber, "Review")
+}
+
+func TestAutoEdgeRefusalNamesTheWorkflow(t *testing.T) {
+	t.Parallel()
+	// Review→Done is automatic and waits for Done itself, so it never fires here.
+	f := newTypedFixture(t, func(s map[string]uuid.UUID) map[string]any {
+		return map[string]any{
+			"states": []map[string]any{
+				{"state_id": s["Todo"], "is_entry": true},
+				{"state_id": s["Review"]},
+				{"state_id": s["Done"]},
+			},
+			"transitions": []map[string]any{
+				{"from_state_id": s["Todo"], "to_state_id": s["Review"]},
+				{"from_state_id": s["Review"], "to_state_id": s["Done"], "is_auto": true, "required_state_ids": []uuid.UUID{s["Done"]}},
+			},
+		}
+	}, nil)
+	story := f.newTask(t, &f.storyType, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Done"]},
+		http.StatusUnprocessableEntity, `the \"Story\" workflow moves tasks from \"Review\" to \"Done\" automatically`)
+}
+
+func TestChangingTypeNeedsAStateOfTheNewWorkflow(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	story := f.newTask(t, &f.storyType, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+
+	// The Bug workflow has no Review.
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": f.bugType.ID},
+		http.StatusUnprocessableEntity, `the \"Bug\" workflow does not use the state \"Review\"; pick one of its start states`)
+	// Done is in it, but is not a start state.
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": f.bugType.ID, "state_id": f.s["Done"], "due_date": time.Now().Add(72 * time.Hour)},
+		http.StatusUnprocessableEntity, `the \"Bug\" workflow does not use the state \"Done\"; pick one of its start states`)
+	if got := getTypedTask(t, env.admin, f.p, story.TaskNumber); got.TaskType == nil || got.TaskType.ID != f.storyType.ID {
+		t.Fatalf("refused type change still applied: %+v", got.TaskType)
+	}
+
+	// With a start state of the new workflow it goes through: Review→Todo is no Story edge, and that's fine.
+	var changed typedTask
+	env.admin.must(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"task_type_id": f.bugType.ID, "state_id": f.s["Todo"]}, http.StatusOK, &changed)
+	if changed.TaskType == nil || changed.TaskType.ID != f.bugType.ID {
+		t.Fatalf("task_type after change = %+v", changed.TaskType)
+	}
+	f.expectState(t, story.TaskNumber, "Todo")
+
+	// A disabled workflow takes any state.
+	other := f.newTask(t, &f.storyType, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", other.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s/enabled", f.bug), map[string]bool{"enabled": false}, http.StatusOK, nil)
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", other.TaskNumber), map[string]any{"task_type_id": f.bugType.ID}, http.StatusOK)
+
+	// No type: the unconfigured default enforces nothing.
+	env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s/enabled", f.bug), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	third := f.newTask(t, &f.storyType, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", third.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", third.TaskNumber), map[string]any{"task_type_id": nil}, http.StatusOK)
+	f.expectState(t, third.TaskNumber, "Review")
+}
+
+func TestUntypedTaskUsesDefaultWorkflow(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s", f.def), linearGraph(f.s["Todo"], f.s["Done"]), http.StatusOK, nil)
+	env.admin.must(t, http.MethodPut, f.p.path("/workflows/%s/enabled", f.def), map[string]bool{"enabled": true}, http.StatusOK, nil)
+
+	untyped := f.newTask(t, nil, "Todo")
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", untyped.TaskNumber), map[string]any{"state_id": f.s["Review"]},
+		http.StatusUnprocessableEntity, `\"Default\"`)
+	// A Story task follows its own workflow, which has Todo→Review.
+	story := f.newTask(t, &f.storyType, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+}
+
+func TestDefaultWorkflowKeepsOldRules(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	due := time.Now().Add(72 * time.Hour)
+	env.admin.must(t, http.MethodPut, f.p.path("/workflow"), map[string]any{
+		"states": []map[string]any{
+			{"state_id": f.s["Todo"], "is_entry": true},
+			{"state_id": f.s["Review"]},
+			{"state_id": f.s["Done"], "requires_due_date": true},
+		},
+		"transitions": []map[string]any{
+			{"from_state_id": f.s["Todo"], "to_state_id": f.s["Review"]},
+			{"from_state_id": f.s["Review"], "to_state_id": f.s["Done"]},
+		},
+	}, http.StatusOK, nil)
+	env.admin.must(t, http.MethodPut, f.p.path("/workflow/enabled"), map[string]bool{"enabled": true}, http.StatusOK, nil)
+
+	// Entry states, edges and required fields, as for a project with one workflow.
+	expectError(t, env.admin, http.MethodPost, f.p.path("/tasks"), map[string]any{"title": "x", "state_id": f.s["Review"]},
+		http.StatusUnprocessableEntity, `the \"Default\" workflow does not allow new tasks to start in \"Review\"`)
+	a := f.newTask(t, nil, "Todo")
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", a.TaskNumber), map[string]any{"state_id": f.s["Done"]},
+		http.StatusUnprocessableEntity, `the \"Default\" workflow does not allow moving from \"Todo\" to \"Done\"`)
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", a.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	expectError(t, env.admin, http.MethodPatch, f.p.path("/tasks/%d", a.TaskNumber), map[string]any{"state_id": f.s["Done"]},
+		http.StatusUnprocessableEntity, "add a due date")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", a.TaskNumber), map[string]any{"state_id": f.s["Done"], "due_date": due}, http.StatusOK)
+
+	// Saving an automatic edge through the old endpoint catches up untyped tasks, and
+	// leaves a Story task parked in the same state alone.
+	b := f.newTask(t, nil, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", b.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	story := f.newTask(t, &f.storyType, "Todo")
+	env.admin.expect(t, http.MethodPatch, f.p.path("/tasks/%d", story.TaskNumber), map[string]any{"state_id": f.s["Review"]}, http.StatusOK)
+	env.admin.must(t, http.MethodPut, f.p.path("/workflow"), map[string]any{
+		"states": []map[string]any{
+			{"state_id": f.s["Todo"], "is_entry": true},
+			{"state_id": f.s["Review"]},
+			{"state_id": f.s["Done"]},
+		},
+		"transitions": []map[string]any{
+			{"from_state_id": f.s["Todo"], "to_state_id": f.s["Review"]},
+			{"from_state_id": f.s["Review"], "to_state_id": f.s["Done"], "is_auto": true, "required_state_ids": []uuid.UUID{f.s["Todo"], f.s["Review"]}},
+		},
+	}, http.StatusOK, nil)
+	f.expectState(t, b.TaskNumber, "Done")
+	f.expectState(t, story.TaskNumber, "Review")
+}
+
+func TestMoveMapsTypeByName(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	dst := newProject(t)
+	ds := stateIDs(t, dst)
+	// dst's default starts tasks in Todo; its "bug" type starts them in Review.
+	dstDefault := dst.createWorkflow(t, "Default", linearGraph(ds["Todo"], ds["Done"]))
+	triage := dst.createWorkflow(t, "Triage", linearGraph(ds["Review"], ds["Done"]))
+	for _, id := range []uuid.UUID{dstDefault, triage} {
+		env.admin.must(t, http.MethodPut, dst.path("/workflows/%s/enabled", id), map[string]bool{"enabled": true}, http.StatusOK, nil)
+	}
+	var dstBug taskTypeBody
+	env.admin.must(t, http.MethodPost, dst.path("/task-types"), map[string]any{"name": "bug", "workflow_id": triage}, http.StatusCreated, &dstBug)
+
+	bug := f.newTask(t, &f.bugType, "Todo")
+	// A Story subtask: dst has no such type, so it lands untyped, in the default's start state.
+	env.admin.createTask(t, f.p, map[string]any{"title": "child", "state_id": f.s["Todo"].String(), "task_type_id": f.storyType.ID.String(), "parent_task_number": bug.TaskNumber})
+
+	var moved task
+	env.admin.must(t, http.MethodPost, f.p.path("/tasks/%d/move", bug.TaskNumber), map[string]string{"target_project_key": dst.Key}, http.StatusOK, &moved)
+	if got := env.admin.getTask(t, dst, moved.TaskNumber); got.StateID != ds["Review"] {
+		t.Fatalf("moved bug in %q, want Review", got.StateName)
+	}
+	if got := getTypedTask(t, env.admin, dst, moved.TaskNumber); got.TaskType == nil || got.TaskType.Name != "bug" || got.TaskType.ID != dstBug.ID {
+		t.Fatalf("moved bug task_type = %+v", got.TaskType)
+	}
+
+	var children []task
+	env.admin.must(t, http.MethodGet, dst.path("/tasks/%d/subtasks", moved.TaskNumber), nil, http.StatusOK, &children)
+	if len(children) != 1 {
+		t.Fatalf("subtasks after move = %+v", children)
+	}
+	if children[0].StateID != ds["Todo"] {
+		t.Fatalf("moved subtask in %q, want Todo", children[0].StateName)
+	}
+	if got := getTypedTask(t, env.admin, dst, children[0].TaskNumber); got.TaskType != nil {
+		t.Fatalf("moved subtask task_type = %+v, want none", got.TaskType)
+	}
+}
+
+func TestCreateTaskChecksTypesEntryState(t *testing.T) {
+	t.Parallel()
+	f := newTypedFixture(t, nil, nil)
+	expectError(t, env.admin, http.MethodPost, f.p.path("/tasks"), map[string]any{"title": "x", "state_id": f.s["Review"], "task_type_id": f.bugType.ID},
+		http.StatusUnprocessableEntity, `the \"Bug\" workflow does not allow new tasks to start in \"Review\"`)
+	expectError(t, env.admin, http.MethodPost, f.p.path("/tasks"), map[string]any{"title": "x", "state_id": f.s["Review"], "task_type_id": f.storyType.ID},
+		http.StatusUnprocessableEntity, `\"Story\"`)
+	// Untyped tasks follow the unconfigured default, so anything goes.
+	f.newTask(t, nil, "Review")
+	f.newTask(t, &f.bugType, "Todo")
 }
