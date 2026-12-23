@@ -212,3 +212,40 @@ func TestTaskTypeInCycleAndModuleLists(t *testing.T) {
 	check("cycle", p.path("/cycles/%s/tasks", cycle.ID))
 	check("module", p.path("/modules/%s/tasks", module.ID))
 }
+
+func TestTaskTypeInSubtaskList(t *testing.T) {
+	t.Parallel()
+	p := newProject(t)
+
+	var bug taskTypeBody
+	env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": "Bug", "color": "#ef4444"}, http.StatusCreated, &bug)
+	parent := env.admin.createTask(t, p, map[string]any{})
+	typed := env.admin.createTask(t, p, map[string]any{"task_type_id": bug.ID.String(), "parent_task_number": parent.TaskNumber})
+	plain := env.admin.createTask(t, p, map[string]any{"parent_task_number": parent.TaskNumber})
+
+	var rows []struct {
+		ID       uuid.UUID `json:"id"`
+		TaskType *struct {
+			ID   uuid.UUID `json:"id"`
+			Name string    `json:"name"`
+		} `json:"task_type"`
+	}
+	env.admin.must(t, http.MethodGet, p.path("/tasks/%d/subtasks", parent.TaskNumber), nil, http.StatusOK, &rows)
+	if len(rows) != 2 {
+		t.Fatalf("%d subtasks", len(rows))
+	}
+	for _, r := range rows {
+		switch r.ID {
+		case typed.ID:
+			if r.TaskType == nil || r.TaskType.ID != bug.ID || r.TaskType.Name != "Bug" {
+				t.Fatalf("typed subtask task_type = %+v", r.TaskType)
+			}
+		case plain.ID:
+			if r.TaskType != nil {
+				t.Fatalf("untyped subtask task_type = %+v", r.TaskType)
+			}
+		default:
+			t.Fatalf("unexpected subtask %s", r.ID)
+		}
+	}
+}

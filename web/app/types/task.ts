@@ -82,6 +82,7 @@ export interface Subtask {
   creator_last_name: string;
   creator_avatar_url?: string;
   assignees?: TaskAssignee[];
+  task_type: TaskTypeInfo | null;
 }
 
 // A task offered in the "attach existing task as a subtask" picker. Shaped to

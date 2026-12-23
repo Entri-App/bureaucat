@@ -1456,6 +1456,7 @@ type SubtaskResponse struct {
 	CreatorLastName  string             `json:"creator_last_name"`
 	CreatorAvatarURL *string            `json:"creator_avatar_url,omitempty"`
 	Assignees        []AssigneeResponse `json:"assignees"`
+	TaskType         *TaskTypeInfo      `json:"task_type"`
 }
 
 // ListSubtasks returns the direct children of a task.
@@ -1503,6 +1504,10 @@ func (h *TaskHandler) ListSubtasks(c *echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load subtask assignees")
 	}
+	typesByTask, err := typesForTasks(ctx, h.store, ids)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task types")
+	}
 
 	out := make([]SubtaskResponse, len(rows))
 	for i, t := range rows {
@@ -1526,6 +1531,9 @@ func (h *TaskHandler) ListSubtasks(c *echo.Context) error {
 			CreatorLastName:  t.CreatorLastName,
 			CreatorAvatarURL: textToStringPtr(t.CreatorAvatarUrl),
 			Assignees:        assignees,
+		}
+		if info, ok := typesByTask[t.ID]; ok {
+			out[i].TaskType = &info
 		}
 	}
 	return c.JSON(http.StatusOK, out)
