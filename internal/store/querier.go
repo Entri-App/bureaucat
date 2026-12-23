@@ -71,7 +71,10 @@ type Querier interface {
 	// Takes a 2-minute lease, so a crash mid-send is retried. At most 5 per webhook per round,
 	// so a slow endpoint can't starve the rest.
 	ClaimWebhookDeliveries(ctx context.Context) ([]ClaimWebhookDeliveriesRow, error)
+	ClearDefaultWorkflow(ctx context.Context, projectID uuid.UUID) error
 	ClearGitConnectionProjects(ctx context.Context, connectionID uuid.UUID) error
+	// Soft-deleted tasks no longer count as users of a type, but still hold its foreign key.
+	ClearTaskTypeOnDeletedTasks(ctx context.Context, taskTypeID pgtype.UUID) error
 	ClearWebhookProjects(ctx context.Context, webhookID uuid.UUID) error
 	// Merge a new activity into an existing open notification: bump the count,
 	// update the latest actor/type/comment, and re-surface as unread.
@@ -88,6 +91,9 @@ type Querier interface {
 	// Only conversations with at least one user message.
 	CountAssistantConversations(ctx context.Context) (CountAssistantConversationsRow, error)
 	CountAttachments(ctx context.Context) (int64, error)
+	// Live tasks that follow the project's default workflow (no type, or a type with no
+	// workflow) whose state the given workflow does not use.
+	CountDefaultFollowersOutsideWorkflow(ctx context.Context, arg CountDefaultFollowersOutsideWorkflowParams) (int32, error)
 	CountDeletedProjects(ctx context.Context) (int64, error)
 	CountEmailNotificationUsers(ctx context.Context) (int64, error)
 	// Projects a token may be limited to: live ones the user belongs to (any live one for admins).
@@ -103,7 +109,11 @@ type Querier interface {
 	CountSubtasks(ctx context.Context) (int64, error)
 	CountTaskComments(ctx context.Context, taskID uuid.UUID) (int64, error)
 	CountTaskLinks(ctx context.Context, taskID uuid.UUID) (int64, error)
+	CountTaskTypesForWorkflow(ctx context.Context, workflowID pgtype.UUID) (int32, error)
 	CountTasksInState(ctx context.Context, stateID uuid.UUID) (int64, error)
+	CountTasksOfType(ctx context.Context, taskTypeID pgtype.UUID) (int32, error)
+	// Live tasks of the type whose state the workflow does not use.
+	CountTasksOfTypeOutsideWorkflow(ctx context.Context, arg CountTasksOfTypeOutsideWorkflowParams) (int32, error)
 	CountTopLevelTasks(ctx context.Context) (int64, error)
 	CountUnreadNotifications(ctx context.Context, arg CountUnreadNotificationsParams) (int64, error)
 	CountUserActivity(ctx context.Context, arg CountUserActivityParams) (int64, error)
@@ -115,6 +125,7 @@ type Querier interface {
 	CountVisitedStates(ctx context.Context, arg CountVisitedStatesParams) (int64, error)
 	CountWebhookDeliveries(ctx context.Context, webhookID uuid.UUID) (int64, error)
 	CountWorkflowEnforcedProjects(ctx context.Context) (int64, error)
+	CountWorkflowStates(ctx context.Context, workflowID uuid.UUID) (int32, error)
 	CountWorkspaceMembers(ctx context.Context, arg CountWorkspaceMembersParams) (int64, error)
 	CountWorkspaceProjects(ctx context.Context, workspaceID uuid.UUID) (int64, error)
 	CountWorkspaces(ctx context.Context) (int64, error)
@@ -131,6 +142,8 @@ type Querier interface {
 	CreateComment(ctx context.Context, arg CreateCommentParams) (CreateCommentRow, error)
 	// ==================== CYCLES ====================
 	CreateCycle(ctx context.Context, arg CreateCycleParams) (Cycle, error)
+	// The old single-workflow endpoints' first save. No row when a concurrent save won.
+	CreateDefaultWorkflowIfMissing(ctx context.Context, projectID uuid.UUID) (Workflow, error)
 	CreateGitConnection(ctx context.Context, arg CreateGitConnectionParams) (GitConnection, error)
 	// ==================== MODULES ====================
 	// The handler is responsible for defaulting `status` to 'backlog' when the
@@ -155,11 +168,14 @@ type Querier interface {
 	CreateTaskLink(ctx context.Context, arg CreateTaskLinkParams) (TaskLink, error)
 	// ==================== TASK TEMPLATES ====================
 	CreateTaskTemplate(ctx context.Context, arg CreateTaskTemplateParams) (TaskTemplate, error)
+	CreateTaskType(ctx context.Context, arg CreateTaskTypeParams) (TaskType, error)
 	CreateUpload(ctx context.Context, arg CreateUploadParams) (Upload, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error)
 	CreateWebhook(ctx context.Context, arg CreateWebhookParams) (Webhook, error)
 	CreateWebhookDeliveries(ctx context.Context, arg CreateWebhookDeliveriesParams) error
 	CreateWebhookEvent(ctx context.Context, arg CreateWebhookEventParams) (uuid.UUID, error)
+	// The first workflow of a project becomes its default.
+	CreateWorkflow(ctx context.Context, arg CreateWorkflowParams) (Workflow, error)
 	CreateWorkflowState(ctx context.Context, arg CreateWorkflowStateParams) error
 	CreateWorkflowTransition(ctx context.Context, arg CreateWorkflowTransitionParams) (uuid.UUID, error)
 	// ==================== WORKSPACES ====================
@@ -180,12 +196,14 @@ type Querier interface {
 	DeleteTaskLink(ctx context.Context, arg DeleteTaskLinkParams) error
 	DeleteTaskModuleLinks(ctx context.Context, taskID uuid.UUID) error
 	DeleteTaskTemplate(ctx context.Context, id uuid.UUID) error
+	DeleteTaskType(ctx context.Context, id uuid.UUID) (int64, error)
 	DeleteUpload(ctx context.Context, id uuid.UUID) error
 	DeleteUserByID(ctx context.Context, id uuid.UUID) error
 	DeleteWebhook(ctx context.Context, id uuid.UUID) error
 	DeleteWebhookOutbox(ctx context.Context, activityIds []uuid.UUID) error
-	DeleteWorkflowStates(ctx context.Context, projectID uuid.UUID) error
-	DeleteWorkflowTransitions(ctx context.Context, projectID uuid.UUID) error
+	DeleteWorkflow(ctx context.Context, id uuid.UUID) (int64, error)
+	DeleteWorkflowStates(ctx context.Context, workflowID uuid.UUID) error
+	DeleteWorkflowTransitions(ctx context.Context, workflowID uuid.UUID) error
 	// Turns a subtask back into a top-level task, only if it belongs to parent_id.
 	DetachSubtask(ctx context.Context, arg DetachSubtaskParams) (int64, error)
 	DisableWebhook(ctx context.Context, arg DisableWebhookParams) error
@@ -205,13 +223,17 @@ type Querier interface {
 	GetAssistantConversation(ctx context.Context, arg GetAssistantConversationParams) (AssistantConversation, error)
 	GetAssistantMattermostThread(ctx context.Context, arg GetAssistantMattermostThreadParams) (uuid.UUID, error)
 	GetAssistantToolOutput(ctx context.Context, arg GetAssistantToolOutputParams) (string, error)
-	GetAutoWorkflowTransition(ctx context.Context, fromStateID uuid.UUID) (GetAutoWorkflowTransitionRow, error)
+	GetAutoWorkflowTransition(ctx context.Context, arg GetAutoWorkflowTransitionParams) (GetAutoWorkflowTransitionRow, error)
 	GetBlockerTaskRef(ctx context.Context, id uuid.UUID) (GetBlockerTaskRefRow, error)
 	GetCommentByID(ctx context.Context, id uuid.UUID) (GetCommentByIDRow, error)
 	GetCycleByID(ctx context.Context, id uuid.UUID) (GetCycleByIDRow, error)
 	GetCycleMetrics(ctx context.Context, cycleID uuid.UUID) (GetCycleMetricsRow, error)
 	GetCycleStateBreakdown(ctx context.Context, cycleID uuid.UUID) ([]GetCycleStateBreakdownRow, error)
 	GetDefaultProjectState(ctx context.Context, projectID uuid.UUID) (ProjectState, error)
+	// ==================== WORKFLOW ENGINE ====================
+	// The project's default workflow: the one tasks follow until task types pick another.
+	GetDefaultWorkflow(ctx context.Context, projectID uuid.UUID) (Workflow, error)
+	GetDefaultWorkflowForUpdate(ctx context.Context, projectID uuid.UUID) (Workflow, error)
 	// The user's role in a project behind the workspace boundary (see the project_access view).
 	GetEffectiveProjectRole(ctx context.Context, arg GetEffectiveProjectRoleParams) (string, error)
 	GetGitConnection(ctx context.Context, id uuid.UUID) (GitConnection, error)
@@ -244,8 +266,6 @@ type Querier interface {
 	GetProjectStateByProjectAndName(ctx context.Context, arg GetProjectStateByProjectAndNameParams) (ProjectState, error)
 	GetProjectViewByID(ctx context.Context, id uuid.UUID) (GetProjectViewByIDRow, error)
 	GetProjectViewBySlug(ctx context.Context, arg GetProjectViewBySlugParams) (GetProjectViewBySlugRow, error)
-	// ==================== WORKFLOW ENGINE ====================
-	GetProjectWorkflow(ctx context.Context, projectID uuid.UUID) (ProjectWorkflow, error)
 	GetRefreshTokenByHash(ctx context.Context, tokenHash string) (RefreshToken, error)
 	GetRefreshTokenByID(ctx context.Context, id uuid.UUID) (RefreshToken, error)
 	GetSetting(ctx context.Context, key string) (Setting, error)
@@ -263,6 +283,12 @@ type Querier interface {
 	// Which of the fields a workflow state can require the task has now.
 	GetTaskRequiredFields(ctx context.Context, id uuid.UUID) (GetTaskRequiredFieldsRow, error)
 	GetTaskTemplateByID(ctx context.Context, id uuid.UUID) (TaskTemplate, error)
+	GetTaskType(ctx context.Context, id uuid.UUID) (TaskType, error)
+	GetTaskTypeByName(ctx context.Context, arg GetTaskTypeByNameParams) (TaskType, error)
+	GetTaskTypeForUpdate(ctx context.Context, id uuid.UUID) (TaskType, error)
+	// The workflow a task follows: its type's, else the project's default. No row when
+	// there is none.
+	GetTaskWorkflow(ctx context.Context, taskID uuid.UUID) (GetTaskWorkflowRow, error)
 	GetUploadByID(ctx context.Context, id uuid.UUID) (Upload, error)
 	GetUserByEmail(ctx context.Context, email string) (GetUserByEmailRow, error)
 	GetUserByEmailOrUsername(ctx context.Context, email string) (GetUserByEmailOrUsernameRow, error)
@@ -275,7 +301,11 @@ type Querier interface {
 	GetWebhookProject(ctx context.Context, id uuid.UUID) (GetWebhookProjectRow, error)
 	// Includes soft-deleted tasks, which task.deleted still has to describe.
 	GetWebhookTask(ctx context.Context, id uuid.UUID) (GetWebhookTaskRow, error)
-	GetWorkflowState(ctx context.Context, stateID uuid.UUID) (WorkflowState, error)
+	GetWorkflow(ctx context.Context, id uuid.UUID) (Workflow, error)
+	// Keeps the workflow from being disabled, deleted or swapped as default until commit.
+	GetWorkflowForShare(ctx context.Context, id uuid.UUID) (Workflow, error)
+	GetWorkflowForUpdate(ctx context.Context, id uuid.UUID) (Workflow, error)
+	GetWorkflowState(ctx context.Context, arg GetWorkflowStateParams) (WorkflowState, error)
 	GetWorkflowTransition(ctx context.Context, arg GetWorkflowTransitionParams) (WorkflowTransition, error)
 	GetWorkspaceByID(ctx context.Context, id uuid.UUID) (Workspace, error)
 	GetWorkspaceByKey(ctx context.Context, workspaceKey string) (Workspace, error)
@@ -369,7 +399,7 @@ type Querier interface {
 	// Batches quiet for 2 seconds, so a request's activity is folded together.
 	ListReadyWebhookOutbox(ctx context.Context) ([]ListReadyWebhookOutboxRow, error)
 	ListSettings(ctx context.Context) ([]Setting, error)
-	ListStateActions(ctx context.Context, stateID uuid.UUID) ([]ListStateActionsRow, error)
+	ListStateActions(ctx context.Context, arg ListStateActionsParams) ([]ListStateActionsRow, error)
 	// Picker source for "attach an existing task as a subtask". Returns project
 	// tasks eligible to become a child of the given parent. Excludes: the parent
 	// itself, tasks already parented to this same parent, and tasks that already
@@ -377,7 +407,7 @@ type Querier interface {
 	// Tasks parented elsewhere ARE included (they can be re-parented) and flagged
 	// via has_parent so the UI can warn.
 	ListSubtaskCandidates(ctx context.Context, arg ListSubtaskCandidatesParams) ([]ListSubtaskCandidatesRow, error)
-	// Child ids + number/state of a task, used to cascade and log a cross-project move.
+	// Child ids + number/state/type of a task, used to cascade and log a cross-project move.
 	ListSubtaskIDsForMove(ctx context.Context, parentID uuid.UUID) ([]ListSubtaskIDsForMoveRow, error)
 	// Direct children of a task, in task-number order. Used on the parent's detail page.
 	ListSubtasks(ctx context.Context, parentID uuid.UUID) ([]ListSubtasksRow, error)
@@ -411,7 +441,13 @@ type Querier interface {
 	ListTaskPullRequests(ctx context.Context, taskID uuid.UUID) ([]ListTaskPullRequestsRow, error)
 	ListTaskReactions(ctx context.Context, taskID uuid.UUID) ([]ListTaskReactionsRow, error)
 	ListTaskTemplates(ctx context.Context, projectID uuid.UUID) ([]TaskTemplate, error)
-	ListTasksInAutoTransitionStates(ctx context.Context, projectID uuid.UUID) ([]ListTasksInAutoTransitionStatesRow, error)
+	ListTaskTypeIDsForWorkflow(ctx context.Context, workflowID pgtype.UUID) ([]uuid.UUID, error)
+	// ==================== TASK TYPES ====================
+	ListTaskTypes(ctx context.Context, projectID uuid.UUID) ([]ListTaskTypesRow, error)
+	ListTaskTypesForTasks(ctx context.Context, taskIds []uuid.UUID) ([]ListTaskTypesForTasksRow, error)
+	// Tasks that follow the workflow and are parked in the source state of one of its
+	// automatic transitions.
+	ListTasksInAutoTransitionStates(ctx context.Context, workflowID uuid.UUID) ([]ListTasksInAutoTransitionStatesRow, error)
 	ListTransitionMoverIDs(ctx context.Context, transitionID uuid.UUID) ([]uuid.UUID, error)
 	ListTransitionRequiredStateIDs(ctx context.Context, transitionID uuid.UUID) ([]uuid.UUID, error)
 	ListUnassignedProjectTasks(ctx context.Context, arg ListUnassignedProjectTasksParams) ([]ListUnassignedProjectTasksRow, error)
@@ -431,11 +467,12 @@ type Querier interface {
 	ListWebhookProjectIDs(ctx context.Context, webhookID uuid.UUID) ([]uuid.UUID, error)
 	// ==================== WEBHOOKS ====================
 	ListWebhooks(ctx context.Context, workspaceID uuid.UUID) ([]Webhook, error)
-	ListWorkflowStateActions(ctx context.Context, projectID uuid.UUID) ([]WorkflowStateAction, error)
-	ListWorkflowStates(ctx context.Context, projectID uuid.UUID) ([]WorkflowState, error)
-	ListWorkflowTransitionMovers(ctx context.Context, projectID uuid.UUID) ([]WorkflowTransitionMover, error)
-	ListWorkflowTransitionRequirements(ctx context.Context, projectID uuid.UUID) ([]WorkflowTransitionRequirement, error)
-	ListWorkflowTransitions(ctx context.Context, projectID uuid.UUID) ([]WorkflowTransition, error)
+	ListWorkflowStateActions(ctx context.Context, workflowID uuid.UUID) ([]WorkflowStateAction, error)
+	ListWorkflowStates(ctx context.Context, workflowID uuid.UUID) ([]WorkflowState, error)
+	ListWorkflowTransitionMovers(ctx context.Context, workflowID uuid.UUID) ([]WorkflowTransitionMover, error)
+	ListWorkflowTransitionRequirements(ctx context.Context, workflowID uuid.UUID) ([]WorkflowTransitionRequirement, error)
+	ListWorkflowTransitions(ctx context.Context, workflowID uuid.UUID) ([]WorkflowTransition, error)
+	ListWorkflows(ctx context.Context, projectID uuid.UUID) ([]ListWorkflowsRow, error)
 	// Live projects in the workspace the user is a member of: what removing them
 	// from the workspace would take away.
 	ListWorkspaceMemberProjects(ctx context.Context, arg ListWorkspaceMemberProjectsParams) ([]ListWorkspaceMemberProjectsRow, error)
@@ -449,6 +486,8 @@ type Querier interface {
 	LockNotificationSlot(ctx context.Context, arg LockNotificationSlotParams) error
 	// Serializes blocker writes per project so concurrent adds can't form a cycle.
 	LockProjectBlockers(ctx context.Context, projectID uuid.UUID) error
+	// Row-locks every workflow of the project, in a fixed order, for a default swap.
+	LockProjectWorkflows(ctx context.Context, projectID uuid.UUID) ([]uuid.UUID, error)
 	// Row-locks a task for the rest of the transaction; no row once it left the project.
 	LockTask(ctx context.Context, arg LockTaskParams) (uuid.UUID, error)
 	MarkAllNotificationsRead(ctx context.Context, arg MarkAllNotificationsReadParams) error
@@ -468,8 +507,9 @@ type Querier interface {
 	// Members missing from the destination workspace are added to it when
 	// add_members is true, otherwise dropped from the project.
 	MoveProjectToWorkspace(ctx context.Context, arg MoveProjectToWorkspaceParams) (Project, error)
-	// Move a task to a different project, assigning a new project-local task number
-	// and state. Cycle/module links and labels are handled separately by the caller.
+	// Move a task to a different project, assigning a new project-local task number,
+	// state and type (one of the target project's, or NULL). Cycle/module links and
+	// labels are handled separately by the caller.
 	MoveTask(ctx context.Context, arg MoveTaskParams) (MoveTaskRow, error)
 	PagesCreatedPerDay(ctx context.Context, arg PagesCreatedPerDayParams) ([]PagesCreatedPerDayRow, error)
 	// Whether any connection in the project's workspace covers the project.
@@ -503,11 +543,15 @@ type Querier interface {
 	// included), so project members always stay a subset of workspace members.
 	RemoveWorkspaceMember(ctx context.Context, arg RemoveWorkspaceMemberParams) (int64, error)
 	RenameAssistantConversation(ctx context.Context, arg RenameAssistantConversationParams) (int64, error)
+	RenameWorkflow(ctx context.Context, arg RenameWorkflowParams) error
 	// Pass a JSON array of {id, new_position} objects.
 	ReorderProjectViews(ctx context.Context, arg ReorderProjectViewsParams) error
 	ResolveAssistantAction(ctx context.Context, arg ResolveAssistantActionParams) (AssistantAction, error)
 	// Tasks named by "KEY-NUM" refs in projects the connection covers.
 	ResolveGitTaskRefs(ctx context.Context, arg ResolveGitTaskRefsParams) ([]ResolveGitTaskRefsRow, error)
+	// The workflow a task of the given type (NULL: no type) in the project follows: the
+	// type's, else the project's default. No row when there is none.
+	ResolveWorkflow(ctx context.Context, arg ResolveWorkflowParams) (ResolveWorkflowRow, error)
 	RestoreProject(ctx context.Context, id uuid.UUID) error
 	RestoreTaskPullRequestByURL(ctx context.Context, arg RestoreTaskPullRequestByURLParams) (int64, error)
 	RevokeAllUserRefreshTokens(ctx context.Context, userID uuid.UUID) error
@@ -533,11 +577,19 @@ type Querier interface {
 	// Marks exactly one state as default for the project, clearing any previous
 	// default. Atomic in a single statement (no transaction needed).
 	SetDefaultProjectState(ctx context.Context, arg SetDefaultProjectStateParams) error
+	SetDefaultWorkflow(ctx context.Context, id uuid.UUID) (int64, error)
 	SetProjectDisabled(ctx context.Context, arg SetProjectDisabledParams) (Project, error)
-	SetProjectWorkflowEnabled(ctx context.Context, arg SetProjectWorkflowEnabledParams) (int64, error)
 	// Sets (or clears) a task's parent. Used to attach/re-parent an existing task
 	// as a subtask.
 	SetTaskParent(ctx context.Context, arg SetTaskParentParams) error
+	SetWorkflowEnabled(ctx context.Context, arg SetWorkflowEnabledParams) (int64, error)
+	// Share-locks every workflow of the project in the same id order LockProjectWorkflows
+	// uses, so a reader holding several of them can't deadlock with a default swap.
+	// Rows read after waiting are their latest versions, so is_default is current.
+	ShareProjectWorkflows(ctx context.Context, projectID uuid.UUID) ([]Workflow, error)
+	// Keeps the type from being pointed at another workflow or deleted until commit.
+	// Taken before ShareProjectWorkflows, the order a remap locks them in.
+	ShareTaskType(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	// Mark the remaining closed-window rows processed so they are never emailed later.
 	SkipEmailNotifications(ctx context.Context, cutoff pgtype.Timestamptz) error
 	SoftDeleteComment(ctx context.Context, id uuid.UUID) error
@@ -560,6 +612,7 @@ type Querier interface {
 	TopUsersByActivity(ctx context.Context, arg TopUsersByActivityParams) ([]TopUsersByActivityRow, error)
 	TouchAssistantConversation(ctx context.Context, arg TouchAssistantConversationParams) error
 	TouchGitConnectionDelivery(ctx context.Context, id uuid.UUID) error
+	TouchWorkflow(ctx context.Context, id uuid.UUID) error
 	// When a member leaves a project, keep their shared views alive by reassigning ownership.
 	TransferOwnedSharedViews(ctx context.Context, arg TransferOwnedSharedViewsParams) error
 	TrimGitAutoCloseErrors(ctx context.Context, projectID uuid.UUID) error
@@ -586,6 +639,7 @@ type Querier interface {
 	UpdateProjectView(ctx context.Context, arg UpdateProjectViewParams) (UpdateProjectViewRow, error)
 	UpdateTask(ctx context.Context, arg UpdateTaskParams) (UpdateTaskRow, error)
 	UpdateTaskTemplate(ctx context.Context, arg UpdateTaskTemplateParams) (TaskTemplate, error)
+	UpdateTaskType(ctx context.Context, arg UpdateTaskTypeParams) (TaskType, error)
 	UpdateUserAvatarURL(ctx context.Context, arg UpdateUserAvatarURLParams) error
 	UpdateUserEmailNotifications(ctx context.Context, arg UpdateUserEmailNotificationsParams) error
 	UpdateUserPassword(ctx context.Context, arg UpdateUserPasswordParams) error
@@ -599,7 +653,6 @@ type Querier interface {
 	// An older delivery (forge_updated_at behind the stored one) changes nothing and returns no row.
 	UpsertGitPullRequest(ctx context.Context, arg UpsertGitPullRequestParams) (GitPullRequest, error)
 	UpsertProjectGitSettings(ctx context.Context, arg UpsertProjectGitSettingsParams) (ProjectGitSetting, error)
-	UpsertProjectWorkflow(ctx context.Context, projectID uuid.UUID) error
 	UpsertSetting(ctx context.Context, arg UpsertSettingParams) (Setting, error)
 	// Returns whether the link is active. A PR unlinked by hand stays unlinked when another connection delivers the same URL.
 	UpsertTaskPullRequest(ctx context.Context, arg UpsertTaskPullRequestParams) (bool, error)

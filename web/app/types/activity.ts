@@ -41,7 +41,8 @@ export type ActivityType =
   | "pr_state_changed"
   | "auto_close_blocked"
   | "link_added"
-  | "link_removed";
+  | "link_removed"
+  | "task_type_changed";
 
 export const ACTIVITY_TYPE_LABELS: Record<ActivityType, string> = {
   task_created: "created the task",
@@ -64,6 +65,7 @@ export const ACTIVITY_TYPE_LABELS: Record<ActivityType, string> = {
   auto_close_blocked: "could not auto-close the task",
   link_added: "added link",
   link_removed: "removed link",
+  task_type_changed: "changed the type",
 };
 
 // field_name holds the relation as seen from the task the entry belongs to.

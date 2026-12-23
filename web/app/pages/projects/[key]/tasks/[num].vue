@@ -65,6 +65,7 @@ const {
   addBlockers,
   removeBlocker,
 } = useTasks();
+const { types: taskTypes, listTaskTypes } = useTaskTypes();
 const { comments, loading: commentsLoading, listComments } = useComments();
 const { activities, loading: activitiesLoading, listActivity } = useActivity();
 const { listAttachments, attachFile, deleteAttachment } = useAttachments();
@@ -111,6 +112,11 @@ const currentState = computed(() =>
   states.value.find((s) => s.id === currentTask.value?.state_id)
 );
 
+// The type row shows once the project has types, or while the task still has one.
+const showTaskType = computed(
+  () => (taskTypes[projectKey.value]?.length ?? 0) > 0 || !!currentTask.value?.task_type
+);
+
 const stateIconMap: Record<string, typeof Circle> = {
   backlog: Clock,
   unstarted: Circle,
@@ -147,6 +153,7 @@ async function loadData(silent = false) {
     listMembers(projectKey.value),
     listStates(projectKey.value),
     listLabels(projectKey.value),
+    listTaskTypes(projectKey.value),
     listComments(projectKey.value, taskNum.value),
     listActivity(projectKey.value, taskNum.value),
     loadTaskAttachments(),
@@ -921,6 +928,18 @@ onDataChanged(() => loadData(true));
             <!-- Sidebar -->
             <div class="w-full border-border pl-8 md:sticky md:top-24 md:w-64 md:shrink-0 md:self-start md:border-l">
               <div class="divide-y divide-border">
+                <!-- Type -->
+                <div v-if="showTaskType" class="flex items-center justify-between py-3">
+                  <p class="text-xs text-muted-foreground">Type</p>
+                  <TaskTypeField
+                    :project-key="projectKey"
+                    :task="currentTask"
+                    :states="states"
+                    :disabled="!isMember || updating"
+                    @updated="listActivity(projectKey, taskNum)"
+                  />
+                </div>
+
                 <!-- State -->
                 <div class="py-3">
                   <div class="flex items-center justify-between">

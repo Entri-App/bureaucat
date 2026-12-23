@@ -206,6 +206,34 @@ func TestFoldSplitsUpdateAndStateChange(t *testing.T) {
 	}
 }
 
+func TestFoldTaskTypeChange(t *testing.T) {
+	bug := map[string]any{"task_type_id": uuid.NewString(), "name": "Bug"}
+	story := map[string]any{"task_type_id": uuid.NewString(), "name": "Story"}
+	types, drafts := foldTypes(t,
+		row(activity.TaskTypeChanged, "web", "", nil, bug),
+		row(activity.TaskTypeChanged, "web", "", bug, story),
+		row(activity.TaskUpdated, "web", "title", "old", "new"),
+	)
+	if !reflect.DeepEqual(types, []string{TaskUpdated}) {
+		t.Fatalf("got %v", types)
+	}
+	change, ok := drafts[0].changes["task_type"].(fromTo)
+	if !ok || change.From != nil || change.To != (taskType{ID: story["task_type_id"].(string), Name: "Story"}) {
+		t.Fatalf("got changes %v, want task_type from none to Story", drafts[0].changes)
+	}
+	if drafts[0].changes["title"] == nil {
+		t.Fatalf("got changes %v, want the title too", drafts[0].changes)
+	}
+
+	// A create swallows the type it was given.
+	if types, _ := foldTypes(t,
+		row(activity.TaskCreated, "web", "", nil, map[string]any{"title": "x"}),
+		row(activity.TaskTypeChanged, "web", "", nil, bug),
+	); !reflect.DeepEqual(types, []string{TaskCreated}) {
+		t.Fatalf("got %v", types)
+	}
+}
+
 func TestFoldDeleteWins(t *testing.T) {
 	types, _ := foldTypes(t,
 		row(activity.TaskUpdated, "web", "title", "old", "new"),

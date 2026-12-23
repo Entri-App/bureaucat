@@ -82,6 +82,7 @@ const iconMap: Record<ActivityType, typeof Plus> = {
   auto_close_blocked: CircleAlert,
   link_added: LinkIcon,
   link_removed: Unlink,
+  task_type_changed: Tag,
 };
 
 interface ActivityFeedItem {
@@ -441,6 +442,12 @@ function getStateChangeDetail(activity: ActivityLogEntry): { from: string; to: s
     const withState = (d: Record<string, unknown>) =>
       d.state_name ? `${d.task_id} (${d.state_name})` : (d.task_id as string);
     return { from: withState(oldData), to: withState(newData) };
+  }
+  if (activity.activity_type === "task_type_changed") {
+    return {
+      from: (oldData?.name as string | undefined) ?? "No type",
+      to: (newData?.name as string | undefined) ?? "No type",
+    };
   }
   if (activity.activity_type !== "state_changed") return null;
 

@@ -13,17 +13,19 @@ import type {
   ProjectState,
   SaveWorkflowRequest,
   Workflow,
+  WorkflowDetail,
   WorkflowStateConfig,
   WorkflowTransitionConfig,
 } from "~/types";
 
 const props = defineProps<{
   projectKey: string;
+  workflowId: string;
   states: ProjectState[];
   members: ProjectMember[];
 }>();
 
-const { getWorkflow, saveWorkflow, setWorkflowEnabled } = useWorkflow();
+const { summaries, listWorkflows, getWorkflowDetail, saveWorkflowById, setEnabledById } = useWorkflow();
 const isDesktop = useMediaQuery("(min-width: 768px)");
 const editable = computed(() => isDesktop.value);
 
@@ -34,7 +36,11 @@ const ROW_GAP = 100;
 const loading = ref(true);
 const saving = ref(false);
 const toggling = ref(false);
-const workflow = ref<Workflow | null>(null);
+const workflow = ref<WorkflowDetail | null>(null);
+// The list entry follows renames made in WorkflowList.
+const title = computed(
+  () => summaries[props.projectKey]?.find((w) => w.id === props.workflowId)?.name ?? workflow.value?.name ?? "Workflow"
+);
 const draftStates = ref<Record<string, WorkflowStateConfig>>({});
 const draftTransitions = ref<WorkflowTransitionConfig[]>([]);
 const savedSnapshot = ref("");
@@ -112,11 +118,17 @@ function payload(): SaveWorkflowRequest {
 const dirty = computed(() => snapshot() !== savedSnapshot.value);
 
 async function load(silent = false) {
+  const id = props.workflowId;
   loading.value = !silent;
-  const res = await getWorkflow(props.projectKey, true);
+  const res = await getWorkflowDetail(props.projectKey, id, true);
+  // Another workflow was picked while this one loaded.
+  if (id !== props.workflowId) return;
   loading.value = false;
   if (!res.success || !res.data) {
     if (!silent) toast.error(res.error || "Failed to load workflow");
+    // If it was deleted elsewhere, the fresh list drops it and the page falls back to the default.
+    // Refreshing the list never triggers another load, so this can't loop.
+    void listWorkflows(props.projectKey, true);
     return;
   }
   if (silent && (dirty.value || saving.value)) return;
@@ -128,6 +140,16 @@ onMounted(() => load());
 onDataChanged(() => {
   if (!loading.value && !dirty.value && !saving.value) load(true);
 });
+// The route guard below has already confirmed dropping unsaved changes.
+watch(
+  () => props.workflowId,
+  () => {
+    workflow.value = null;
+    selected.value = null;
+    savedSnapshot.value = snapshot();
+    load();
+  }
+);
 watch(
   () => props.states.map((s) => s.id).join(),
   () => workflow.value && buildDraft(workflow.value)
@@ -246,7 +268,7 @@ function discard() {
 
 async function save() {
   saving.value = true;
-  const res = await saveWorkflow(props.projectKey, payload());
+  const res = await saveWorkflowById(props.projectKey, props.workflowId, payload());
   saving.value = false;
   if (!res.success || !res.data) {
     toast.error(res.error || "Failed to save workflow");
@@ -259,7 +281,7 @@ async function save() {
 
 async function toggleEnabled(enabled: boolean) {
   toggling.value = true;
-  const res = await setWorkflowEnabled(props.projectKey, enabled);
+  const res = await setEnabledById(props.projectKey, props.workflowId, enabled);
   toggling.value = false;
   if (!res.success || !res.data) {
     toast.error(res.error || "Failed to update workflow");
@@ -276,14 +298,17 @@ onMounted(() => window.addEventListener("beforeunload", onBeforeUnload));
 onBeforeUnmount(() => window.removeEventListener("beforeunload", onBeforeUnload));
 const confirmLeave = () => !dirty.value || window.confirm("Discard unsaved workflow changes?");
 onBeforeRouteLeave(confirmLeave);
-onBeforeRouteUpdate((to) => to.query.tab === "workflow" || confirmLeave());
+// Staying on this tab and this workflow keeps the draft; anything else drops it.
+onBeforeRouteUpdate(
+  (to) => (to.query.tab === "workflow" && to.query.workflow === props.workflowId) || confirmLeave()
+);
 </script>
 
 <template>
   <div class="space-y-4">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div class="space-y-1">
-        <h2 class="text-lg font-semibold">Workflow</h2>
+        <h2 class="text-lg font-semibold">{{ title }}</h2>
         <p class="max-w-xl text-sm text-muted-foreground">
           When on, tasks can only move along the arrows below, and each arrow can be limited to certain people. States can
           also assign or unassign people when a task enters them. An automatic arrow moves a task on by itself once it

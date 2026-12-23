@@ -48,6 +48,7 @@ const selectedTemplateId = ref("");
 const form = ref({
   title: "",
   description: "",
+  task_type_id: null as string | null,
   state_id: "",
   priority: 0,
   estimate: "" as string | number,
@@ -74,23 +75,50 @@ const descriptionDraft = useDraft(
   })
 );
 
-const { workflows, getWorkflow } = useWorkflow();
+const { workflowForTask } = useWorkflow();
+const { types, listTaskTypes } = useTaskTypes();
 watch(
   projectKey,
   (key) => {
-    if (key) getWorkflow(key);
+    if (key) listTaskTypes(key);
   },
   { immediate: true }
 );
-// With the workflow engine on, new tasks may only start in entry states.
+const projectTypes = computed(() => types[projectKey.value] ?? []);
+// With the workflow engine on, new tasks may only start in an entry state of
+// the workflow their type follows (the project default when untyped).
+const startWorkflow = computed(() => {
+  const key = projectKey.value;
+  return workflowForTask(key, { project_key: key, state_id: "", task_type_id: form.value.task_type_id }, projectTypes.value);
+});
 const startStates = computed(() => {
-  const entry = entryStateIds(workflows[projectKey.value]);
+  const entry = entryStateIds(startWorkflow.value);
   return entry ? states.value.filter((s) => entry.has(s.id)) : states.value;
 });
 const defaultState = computed(
   () => startStates.value.find((s) => s.is_default) ?? (startStates.value === states.value ? undefined : startStates.value[0])
 );
-watch(startStates, (list) => {
+// A new type starts the task in its workflow's first entry state; with no
+// workflow restricting it, the chosen state stays. When the type's workflow
+// hasn't loaded yet, the reset waits for it unless the user picks a state first.
+const resetStateOnLoad = ref(false);
+watch(
+  () => form.value.task_type_id,
+  () => {
+    resetStateOnLoad.value = !startWorkflow.value;
+    if (startWorkflow.value && startStates.value !== states.value) {
+      form.value.state_id = defaultState.value?.id || "";
+    }
+  }
+);
+watch([startStates, startWorkflow], ([list, wf]) => {
+  if (resetStateOnLoad.value && wf) {
+    resetStateOnLoad.value = false;
+    if (list !== states.value) {
+      form.value.state_id = defaultState.value?.id || "";
+      return;
+    }
+  }
   if (form.value.state_id && !list.some((s) => s.id === form.value.state_id)) {
     form.value.state_id = defaultState.value?.id || "";
   }
@@ -160,6 +188,7 @@ async function handleSubmit() {
   const result = await createTask(projectKey.value, {
     title: form.value.title,
     description: form.value.description || undefined,
+    task_type_id: form.value.task_type_id ?? undefined,
     state_id: form.value.state_id || undefined,
     priority: form.value.priority,
     estimate: estimate ?? undefined,
@@ -382,11 +411,21 @@ onMounted(() => {
               />
             </div>
 
-            <!-- State, Priority & Estimate -->
-            <div class="grid grid-cols-2 gap-4 sm:grid-cols-3">
+            <!-- Type, State, Priority & Estimate -->
+            <div class="grid grid-cols-2 gap-4" :class="projectTypes.length ? 'sm:grid-cols-4' : 'sm:grid-cols-3'">
+              <div v-if="projectTypes.length" class="space-y-2">
+                <Label for="task_type">Type</Label>
+                <TaskTypeSelect
+                  id="task_type"
+                  v-model="form.task_type_id"
+                  :types="projectTypes"
+                  :disabled="loading"
+                />
+              </div>
+
               <div class="space-y-2">
                 <Label for="state">State</Label>
-                <Select v-model="form.state_id" :disabled="loading">
+                <Select v-model="form.state_id" :disabled="loading" @update:model-value="resetStateOnLoad = false">
                   <SelectTrigger id="state" class="w-full">
                     <SelectValue placeholder="Select a state" />
                   </SelectTrigger>

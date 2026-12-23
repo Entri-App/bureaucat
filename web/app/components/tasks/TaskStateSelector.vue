@@ -9,7 +9,7 @@ const props = withDefaults(
     disabled?: boolean;
     compact?: boolean;
     dense?: boolean;
-    // When set, states the project workflow doesn't allow for this task are disabled.
+    // When set, states the task's workflow doesn't allow are disabled.
     task?: WorkflowTaskRef;
   }>(),
   { compact: false, dense: false }
@@ -23,18 +23,23 @@ const open = ref(false);
 
 const currentState = computed(() => props.states.find((s) => s.id === props.modelValue));
 
-const { workflows, getWorkflow } = useWorkflow();
+const { workflowForTask } = useWorkflow();
+const { types, listTaskTypes } = useTaskTypes();
 const { user } = useAuth();
 watch(
   () => props.task?.project_key,
   (key) => {
-    if (key) getWorkflow(key);
+    if (key) listTaskTypes(key);
   },
   { immediate: true }
 );
-const allowed = computed(() =>
-  props.task ? allowedTargetStateIds(workflows[props.task.project_key], props.task, user.value?.id) : null
-);
+// Follows the task's own workflow (its type's, else the project default).
+const allowed = computed(() => {
+  const task = props.task;
+  if (!task) return null;
+  const wf = workflowForTask(task.project_key, task, types[task.project_key] ?? []);
+  return allowedTargetStateIds(wf, task, user.value?.id);
+});
 
 function getStateIcon(stateType: string) {
   switch (stateType) {
@@ -123,7 +128,7 @@ function select(state: ProjectState) {
                 <Lock
                   v-else-if="allowed && !allowed.has(state.id)"
                   class="ml-auto size-3.5 text-muted-foreground"
-                  aria-label="Not allowed by the project workflow"
+                  aria-label="Not allowed by this task's workflow"
                 />
               </CommandItem>
             </CommandGroup>

@@ -89,6 +89,7 @@ type CycleTaskResponse struct {
 	DueDate    *time.Time         `json:"due_date,omitempty"`
 	Assignees  []AssigneeResponse `json:"assignees"`
 	Labels     []TaskLabelInfo    `json:"labels"`
+	TaskType   *TaskTypeInfo      `json:"task_type"`
 
 	CreatedBy        uuid.UUID `json:"created_by"`
 	CreatorFirstName string    `json:"creator_first_name,omitempty"`
@@ -555,6 +556,10 @@ func (h *CycleHandler) ListCycleTasks(c *echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load labels")
 	}
+	typesByTask, err := typesForTasks(ctx, h.store, ids)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task types")
+	}
 
 	out := make([]CycleTaskResponse, len(rows))
 	for i, t := range rows {
@@ -582,6 +587,9 @@ func (h *CycleHandler) ListCycleTasks(c *echo.Context) error {
 		}
 		if out[i].Assignees == nil {
 			out[i].Assignees = []AssigneeResponse{}
+		}
+		if info, ok := typesByTask[t.ID]; ok {
+			out[i].TaskType = &info
 		}
 		if out[i].Labels == nil {
 			out[i].Labels = []TaskLabelInfo{}

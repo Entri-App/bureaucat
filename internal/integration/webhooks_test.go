@@ -176,6 +176,32 @@ func TestWebhookTaskLifecycle(t *testing.T) {
 	}
 }
 
+func TestWebhookTaskTypeChange(t *testing.T) {
+	t.Parallel()
+	p := newProject(t)
+	r := newReceiver(t)
+	newWebhook(t, p, r, nil)
+	var bug taskTypeBody
+	env.admin.must(t, http.MethodPost, p.path("/task-types"), map[string]any{"name": "Bug", "color": "#ef4444"}, http.StatusCreated, &bug)
+
+	tk := env.admin.createTask(t, p, map[string]any{"title": "Typed later"})
+	r.wait(t, "task.created", 1)
+	env.admin.must(t, http.MethodPatch, p.path("/tasks/%d", tk.TaskNumber), map[string]any{"task_type_id": bug.ID}, http.StatusOK, nil)
+	r.wait(t, "task.updated", 1)
+
+	got := r.ofType("task.updated")[0].Data
+	change, ok := got.Changes["task_type"]
+	if !ok || change["from"] != nil {
+		t.Fatalf("task.updated: got changes %v, want task_type from null", got.Changes)
+	}
+	if to, _ := change["to"].(map[string]any); to["id"] != bug.ID.String() || to["name"] != "Bug" {
+		t.Fatalf("task.updated: task_type changed to %v, want %s", change["to"], bug.ID)
+	}
+	if typ, _ := got.Task["task_type"].(map[string]any); typ["id"] != bug.ID.String() || typ["name"] != "Bug" || typ["color"] != "#ef4444" {
+		t.Fatalf("task.updated: task snapshot task_type = %v", got.Task["task_type"])
+	}
+}
+
 func TestWebhookMoveToAnotherWorkspaceHidesContents(t *testing.T) {
 	t.Parallel()
 	from, to := newProject(t), newProject(t)

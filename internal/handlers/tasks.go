@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"slices"
@@ -145,6 +146,7 @@ type TaskResponse struct {
 	CreatorAvatarURL *string           `json:"creator_avatar_url,omitempty"`
 	Assignees       []AssigneeResponse `json:"assignees,omitempty"`
 	Labels          []TaskLabelInfo    `json:"labels,omitempty"`
+	TaskType        *TaskTypeInfo      `json:"task_type"`
 	CommentCount    int                `json:"comment_count"`
 	ParentTaskID     *uuid.UUID        `json:"parent_task_id,omitempty"`
 	ParentTaskNumber *int              `json:"parent_task_number,omitempty"`
@@ -204,6 +206,7 @@ type CreateTaskRequest struct {
 	DueDate     *time.Time `json:"due_date"`
 	Assignees   []string   `json:"assignees"`
 	Labels      []string   `json:"labels"`
+	TaskTypeID  *string    `json:"task_type_id"`
 	// ParentTaskNumber, when set, creates this task as a subtask of the given
 	// (project-local) parent task. One level only: the parent must not itself
 	// be a subtask.
@@ -223,6 +226,7 @@ type UpdateTaskRequest struct {
 	Estimate    NullableInt  `json:"estimate"`
 	StartDate   NullableTime `json:"start_date"`
 	DueDate     NullableTime `json:"due_date"`
+	TaskTypeID  NullableUUID `json:"task_type_id"`
 }
 
 // PaginatedTasksResponse represents a paginated list of tasks.
@@ -318,6 +322,15 @@ func (h *TaskHandler) respondTaskList(c *echo.Context, params store.FilterListPa
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task associations")
 	}
 
+	typeIDs := make([]uuid.UUID, len(tasks))
+	for i, t := range tasks {
+		typeIDs[i] = t.ID
+	}
+	typesByTask, err := typesForTasks(ctx, h.store, typeIDs)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task types")
+	}
+
 	var matches map[uuid.UUID]store.TaskMatch
 	if text := store.SearchTextFromTree(params.Tree); text != "" && len(tasks) > 0 {
 		ids := make([]uuid.UUID, len(tasks))
@@ -353,6 +366,7 @@ func (h *TaskHandler) respondTaskList(c *echo.Context, params store.FilterListPa
 			CreatorAvatarURL: textToStringPtr(t.CreatorAvatarUrl),
 			Assignees:        assigneesByTask[t.ID],
 			Labels:           labelsByTask[t.ID],
+			TaskType:         taskTypeInfoPtr(typesByTask, t.ID),
 			CommentCount:     int(t.CommentCount),
 			CreatedAt:        t.CreatedAt.Time,
 			UpdatedAt:        t.UpdatedAt.Time,
@@ -607,19 +621,20 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		if err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, "invalid state_id")
 		}
-	} else {
-		// Use default state
-		defaultState, err := h.store.GetDefaultProjectState(ctx, projectID)
-		if err != nil {
-			return echo.NewHTTPError(http.StatusInternalServerError, "failed to get default state")
+		if st, err := h.store.GetProjectStateByID(ctx, stateID); err != nil || st.ProjectID != projectID {
+			return echo.NewHTTPError(http.StatusBadRequest, "state does not belong to this project")
 		}
-		stateID = defaultState.ID
 	}
-	if st, err := h.store.GetProjectStateByID(ctx, stateID); err != nil || st.ProjectID != projectID {
-		return echo.NewHTTPError(http.StatusBadRequest, "state does not belong to this project")
-	}
-	if err := workflow.CheckEntry(ctx, h.store, projectID, stateID); err != nil {
-		return workflowHTTPError(err)
+	var taskTypeID pgtype.UUID
+	if req.TaskTypeID != nil {
+		id, err := uuid.Parse(*req.TaskTypeID)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, "invalid task_type_id")
+		}
+		if _, err := taskTypeInProject(ctx, h.store, projectID, id); err != nil {
+			return err
+		}
+		taskTypeID = pgtype.UUID{Bytes: id, Valid: true}
 	}
 	has := workflow.TaskFields{DueDate: req.DueDate != nil, Estimate: req.Estimate != nil}
 	for _, s := range req.Assignees {
@@ -627,8 +642,43 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 			has.Assignees = append(has.Assignees, id)
 		}
 	}
-	if err := workflow.CheckRequiredFields(ctx, h.store, projectID, stateID, has); err != nil {
-		return workflowHTTPError(err)
+	// wf is the workflow the task follows: its type's, else the project's default.
+	var wf workflow.Workflow
+	// startTask picks the task's state and checks the workflow's rules for it, in the
+	// create's transaction, so a remap of the type or a default swap can't slip in
+	// between the check and the insert.
+	startTask := func(q *store.Queries) error {
+		typeID := uuid.NullUUID{UUID: taskTypeID.Bytes, Valid: taskTypeID.Valid}
+		if err := shareTaskWorkflow(ctx, q, projectID, typeID); err != nil {
+			return err
+		}
+		var err error
+		if wf, err = workflow.ForType(ctx, q, projectID, typeID); err != nil {
+			return err
+		}
+		if req.StateID == nil {
+			// No state picked: an enforced workflow starts the task in its entry state,
+			// as a move does; otherwise the project's default state.
+			entry, err := destEntryState(ctx, q, projectID, wf)
+			var wfErr *workflow.Error
+			if err != nil && !errors.As(err, &wfErr) {
+				return err
+			}
+			// A workflow with no start state falls through: CheckEntry refuses the default.
+			if entry != nil {
+				stateID = entry.ID
+			} else {
+				defaultState, err := q.GetDefaultProjectState(ctx, projectID)
+				if err != nil {
+					return err
+				}
+				stateID = defaultState.ID
+			}
+		}
+		if err := workflow.CheckEntry(ctx, q, wf, stateID); err != nil {
+			return err
+		}
+		return workflow.CheckRequiredFields(ctx, q, wf, stateID, has)
 	}
 
 	priority := int32(0)
@@ -699,10 +749,15 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		DueDate:      timePtrToTimestamptz(req.DueDate),
 		ParentTaskID: parentTaskID,
 		Estimate:     intToPgtypeInt4(req.Estimate),
+		TaskTypeID:   taskTypeID,
 	}
 	var task store.CreateTaskRow
 	var mentioned []uuid.UUID
 	create := func(q *store.Queries, feed *activity.Feed) error {
+		if err := startTask(q); err != nil {
+			return err
+		}
+		createParams.StateID = stateID
 		nextNumber, err := q.GetNextTaskNumber(ctx, projectID)
 		if err != nil {
 			return err
@@ -784,13 +839,20 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		if err == nil {
 			break
 		}
+		if violatesConstraint(err, taskTypeFKey) || errors.Is(err, errTaskTypeGone) {
+			return taskTypeDeleted()
+		}
+		var wfErr *workflow.Error
+		if errors.As(err, &wfErr) {
+			return workflowHTTPError(err)
+		}
 		if !isUniqueViolation(err) || attempt >= 9 {
 			log.Printf("tasks: failed to create task in project %s: %v", projectKey, err)
 			return echo.NewHTTPError(http.StatusInternalServerError, "failed to create task")
 		}
 	}
 
-	h.applyWorkflowOnEnter(ctx, requestBaseURL(c), projectID, projectKey, task.ID, int(task.TaskNumber), task.Title, stateID, userID)
+	h.applyWorkflowOnEnter(ctx, requestBaseURL(c), wf, projectKey, task.ID, int(task.TaskNumber), task.Title, stateID, userID)
 
 	// Send notifications for assignees and mentions
 	if h.notificationService != nil {
@@ -830,6 +892,10 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 	// Get assignees and labels
 	assignees := h.getTaskAssignees(ctx, task.ID)
 	labels := h.getTaskLabels(ctx, task.ID)
+	taskType, err := taskTypeOf(ctx, h.store, task.ID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task type")
+	}
 
 	return c.JSON(http.StatusCreated, TaskResponse{
 		ID:              fullTask.ID,
@@ -853,6 +919,7 @@ func (h *TaskHandler) CreateTask(c *echo.Context) error {
 		CreatorAvatarURL: textToStringPtr(fullTask.CreatorAvatarUrl),
 		Assignees:       assignees,
 		Labels:          labels,
+		TaskType:        taskType,
 		ParentTaskID:     pgUUIDToUUIDPtr(fullTask.ParentTaskID),
 		ParentTaskNumber: pgInt4ToIntPtr(fullTask.ParentTaskNumber),
 		ParentTaskTitle:  textToStringPtr(fullTask.ParentTaskTitle),
@@ -904,6 +971,10 @@ func (h *TaskHandler) GetTask(c *echo.Context) error {
 	assignees := h.getTaskAssignees(ctx, task.ID)
 	labels := h.getTaskLabels(ctx, task.ID)
 	cycleID, cycleTitle := h.getTaskCycle(ctx, task.ID)
+	taskType, err := taskTypeOf(ctx, h.store, task.ID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task type")
+	}
 
 	return c.JSON(http.StatusOK, TaskResponse{
 		ID:              task.ID,
@@ -927,6 +998,7 @@ func (h *TaskHandler) GetTask(c *echo.Context) error {
 		CreatorAvatarURL: textToStringPtr(task.CreatorAvatarUrl),
 		Assignees:       assignees,
 		Labels:          labels,
+		TaskType:        taskType,
 		ParentTaskID:     pgUUIDToUUIDPtr(task.ParentTaskID),
 		ParentTaskNumber: pgInt4ToIntPtr(task.ParentTaskNumber),
 		ParentTaskTitle:  textToStringPtr(task.ParentTaskTitle),
@@ -1054,7 +1126,77 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		if st, err := q.GetProjectStateByID(ctx, id); err != nil || st.ProjectID != projectID {
 			return echo.NewHTTPError(http.StatusBadRequest, "state does not belong to this project")
 		}
-		if err := workflow.CheckTransition(ctx, q, projectID, oldTask.ID, oldTask.CreatedBy, oldTask.StateID, id, userID); err != nil {
+	}
+
+	var newType, oldType *store.TaskType
+	if req.TaskTypeID.Set {
+		if req.TaskTypeID.Value != nil {
+			tt, err := taskTypeInProject(ctx, q, projectID, *req.TaskTypeID.Value)
+			if err != nil {
+				return err
+			}
+			newType = &tt
+		}
+		if oldTask.TaskTypeID.Valid {
+			if tt, err := q.GetTaskType(ctx, oldTask.TaskTypeID.Bytes); err == nil {
+				oldType = &tt
+			}
+		}
+	}
+	typeChanged := req.TaskTypeID.Set && taskTypeChanged(oldTask.TaskTypeID, req.TaskTypeID.Value)
+	stateChanged := stateID.Valid && uuid.UUID(stateID.Bytes) != oldTask.StateID
+	// The state the task is in after this update.
+	newStateID := oldTask.StateID
+	if stateID.Valid {
+		newStateID = stateID.Bytes
+	}
+
+	// The type the task has after this update.
+	typeID := uuid.NullUUID{UUID: oldTask.TaskTypeID.Bytes, Valid: oldTask.TaskTypeID.Valid}
+	if req.TaskTypeID.Set {
+		typeID = uuid.NullUUID{}
+		if req.TaskTypeID.Value != nil {
+			typeID = uuid.NullUUID{UUID: *req.TaskTypeID.Value, Valid: true}
+		}
+	}
+	if typeChanged || stateID.Valid {
+		if err := shareTaskWorkflow(ctx, q, projectID, typeID); errors.Is(err, errTaskTypeGone) {
+			return taskTypeDeleted()
+		} else if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to update task")
+		}
+	}
+
+	// wf is the workflow the task follows after this update. It is read only when the
+	// state or the type may change; it stays zero otherwise.
+	var wf workflow.Workflow
+	// sameWorkflow is set when a type change leaves the task in the workflow it follows.
+	sameWorkflow := false
+	switch {
+	case typeChanged:
+		if wf, err = workflow.ForType(ctx, q, projectID, typeID); err != nil {
+			return workflowHTTPError(err)
+		}
+		oldWf, err := workflow.ForTask(ctx, q, oldTask.ID)
+		if err != nil {
+			return workflowHTTPError(err)
+		}
+		sameWorkflow = oldWf.ID != uuid.Nil && oldWf.ID == wf.ID
+		if sameWorkflow {
+			// The task stays in its workflow: the state is kept, and a new one is a move in it.
+			err = workflow.CheckTransition(ctx, q, wf, oldTask.ID, oldTask.CreatedBy, oldTask.StateID, newStateID, userID)
+		} else {
+			// The task re-enters through the new type's workflow, so no transition is checked.
+			err = workflow.CheckTypeChange(ctx, q, wf, newStateID)
+		}
+		if err != nil {
+			return workflowHTTPError(err)
+		}
+	case stateID.Valid:
+		if wf, err = workflow.ForTask(ctx, q, oldTask.ID); err != nil {
+			return workflowHTTPError(err)
+		}
+		if err := workflow.CheckTransition(ctx, q, wf, oldTask.ID, oldTask.CreatedBy, oldTask.StateID, newStateID, userID); err != nil {
 			return workflowHTTPError(err)
 		}
 	}
@@ -1080,7 +1222,8 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	if effectiveStart != nil && effectiveDue != nil && effectiveDue.Before(*effectiveStart) {
 		return echo.NewHTTPError(http.StatusBadRequest, "due date cannot be before start date")
 	}
-	if stateID.Valid && uuid.UUID(stateID.Bytes) != oldTask.StateID {
+	// A type change that keeps the workflow and the state does not move the task.
+	if stateChanged || (typeChanged && !sameWorkflow) {
 		// Check the task as it will be: this request may set the due date or estimate too.
 		has, err := workflow.CurrentTaskFields(ctx, q, oldTask.ID)
 		if err != nil {
@@ -1090,7 +1233,9 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		if req.Estimate.Set {
 			has.Estimate = req.Estimate.Value != nil
 		}
-		if err := workflow.CheckRequiredFields(ctx, q, projectID, stateID.Bytes, has); err != nil {
+		// A type change that keeps the state runs no on-enter actions (see below).
+		has.StaysInState = !stateChanged
+		if err := workflow.CheckRequiredFields(ctx, q, wf, newStateID, has); err != nil {
 			return workflowHTTPError(err)
 		}
 	}
@@ -1112,7 +1257,12 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		DueDate:         dueDateArg,
 		UpdateEstimate:  req.Estimate.Set,
 		Estimate:        intToPgtypeInt4(req.Estimate.Value),
+		SetTaskType:     req.TaskTypeID.Set,
+		TaskTypeID:      uuidPtrToPgtype(req.TaskTypeID.Value),
 	})
+	if violatesConstraint(err, taskTypeFKey) {
+		return taskTypeDeleted()
+	}
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to update task")
 	}
@@ -1191,8 +1341,16 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 			})
 		}
 	}
+	if typeChanged {
+		feed.Log(ctx, activity.LogActivityParams{
+			TaskID:       task.ID,
+			ActivityType: activity.TaskTypeChanged,
+			ActorID:      userID,
+			OldValue:     taskTypeActivityValue(oldType),
+			NewValue:     taskTypeActivityValue(newType),
+		})
+	}
 	// Logged last, so the workflow entries that follow stay next to it in the feed.
-	stateChanged := stateID.Valid && stateID.Bytes != oldTask.StateID
 	if stateChanged {
 		oldState, _ := q.GetProjectStateByID(ctx, oldTask.StateID)
 		newState, _ := q.GetProjectStateByID(ctx, uuid.UUID(stateID.Bytes))
@@ -1220,11 +1378,13 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	feed.Notify()
 
 	if stateChanged {
-		h.applyWorkflowOnEnter(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
-		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
+		h.applyWorkflowOnEnter(ctx, requestBaseURL(c), wf, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
+		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), wf, projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
 	} else if req.DueDate.Set || req.Estimate.Set {
 		// An automatic move held back for a missing due date or estimate can go ahead now.
-		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
+		if wf, err := workflow.ForTask(ctx, h.store, task.ID); err == nil {
+			h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), wf, projectID, projectKey, task.ID, taskNum, task.Title, task.StateID, userID)
+		}
 	}
 
 	notifyMentions(ctx, h.notificationService, h.store, mentioned, userID, projectKey, taskNum, task.Title, requestBaseURL(c))
@@ -1238,6 +1398,10 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 	// Get assignees and labels
 	assignees := h.getTaskAssignees(ctx, task.ID)
 	labels := h.getTaskLabels(ctx, task.ID)
+	taskType, err := taskTypeOf(ctx, h.store, task.ID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task type")
+	}
 
 	return c.JSON(http.StatusOK, TaskResponse{
 		ID:              fullTask.ID,
@@ -1261,6 +1425,7 @@ func (h *TaskHandler) UpdateTask(c *echo.Context) error {
 		CreatorAvatarURL: textToStringPtr(fullTask.CreatorAvatarUrl),
 		Assignees:       assignees,
 		Labels:          labels,
+		TaskType:        taskType,
 		SubtaskCount:    int(fullTask.SubtaskCount),
 		CommentCount:    int(fullTask.CommentCount),
 		CreatedAt:       fullTask.CreatedAt.Time,
@@ -1347,6 +1512,7 @@ type SubtaskResponse struct {
 	CreatorLastName  string             `json:"creator_last_name"`
 	CreatorAvatarURL *string            `json:"creator_avatar_url,omitempty"`
 	Assignees        []AssigneeResponse `json:"assignees"`
+	TaskType         *TaskTypeInfo      `json:"task_type"`
 }
 
 // ListSubtasks returns the direct children of a task.
@@ -1394,6 +1560,10 @@ func (h *TaskHandler) ListSubtasks(c *echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load subtask assignees")
 	}
+	typesByTask, err := typesForTasks(ctx, h.store, ids)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task types")
+	}
 
 	out := make([]SubtaskResponse, len(rows))
 	for i, t := range rows {
@@ -1417,6 +1587,9 @@ func (h *TaskHandler) ListSubtasks(c *echo.Context) error {
 			CreatorLastName:  t.CreatorLastName,
 			CreatorAvatarURL: textToStringPtr(t.CreatorAvatarUrl),
 			Assignees:        assignees,
+		}
+		if info, ok := typesByTask[t.ID]; ok {
+			out[i].TaskType = &info
 		}
 	}
 	return c.JSON(http.StatusOK, out)
@@ -1759,7 +1932,9 @@ func (h *TaskHandler) AddAssignee(c *echo.Context) error {
 
 	h.notifyAssigned(ctx, requestBaseURL(c), userID, assigneeID, c.Request().Header.Get(auth.HeaderProjectKey), taskNum, task.Title)
 	// An automatic move held back for a missing assignee can go ahead now.
-	h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), projectID, c.Request().Header.Get(auth.HeaderProjectKey), task.ID, taskNum, task.Title, task.StateID, userID)
+	if wf, err := workflow.ForTask(ctx, h.store, task.ID); err == nil {
+		h.applyWorkflowAutoAdvance(ctx, requestBaseURL(c), wf, projectID, c.Request().Header.Get(auth.HeaderProjectKey), task.ID, taskNum, task.Title, task.StateID, userID)
+	}
 
 	return c.JSON(http.StatusCreated, map[string]string{"message": "assignee added"})
 }
@@ -2235,14 +2410,13 @@ func pickEntryState(states []store.ProjectState, entry map[uuid.UUID]bool) (stor
 	return store.ProjectState{}, false
 }
 
-// destEntryState returns the state moved tasks must land in when dest enforces
-// a workflow, or nil when it does not.
-func destEntryState(ctx context.Context, q store.Querier, projectID uuid.UUID) (*store.ProjectState, error) {
-	on, err := workflow.Enabled(ctx, q, projectID)
-	if err != nil || !on {
-		return nil, err
+// destEntryState returns the state a moved task must land in when wf, the workflow
+// it follows in the destination project projectID, is enforced, or nil when it is not.
+func destEntryState(ctx context.Context, q store.Querier, projectID uuid.UUID, wf workflow.Workflow) (*store.ProjectState, error) {
+	if wf.ID == uuid.Nil || !wf.Enabled {
+		return nil, nil
 	}
-	wfStates, err := q.ListWorkflowStates(ctx, projectID)
+	wfStates, err := q.ListWorkflowStates(ctx, wf.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -2258,12 +2432,22 @@ func destEntryState(ctx context.Context, q store.Querier, projectID uuid.UUID) (
 	}
 	st, ok := pickEntryState(states, entry)
 	if !ok {
-		return nil, &workflow.Error{Status: http.StatusUnprocessableEntity, Message: "the target project's workflow has no entry state to move tasks into"}
+		return nil, &workflow.Error{Status: http.StatusUnprocessableEntity, Message: fmt.Sprintf("the %q workflow of the target project has no entry state to move tasks into", wf.Name)}
 	}
 	return &st, nil
 }
 
+// taskTypeChanged reports whether setting the type to next changes it from current.
+func taskTypeChanged(current pgtype.UUID, next *uuid.UUID) bool {
+	if next == nil {
+		return current.Valid
+	}
+	return !current.Valid || uuid.UUID(current.Bytes) != *next
+}
+
 var errTaskGone = errors.New("task not found")
+
+var errTaskTypeGone = errors.New("task type was deleted")
 
 // lockTaskByNumber row-locks the task in q's transaction and returns it as read after the lock,
 // so checks run against the version the write replaces. errTaskGone if it left the project.
@@ -2283,6 +2467,46 @@ func lockTaskByNumber(ctx context.Context, q *store.Queries, projectID uuid.UUID
 	return locked, nil
 }
 
+// shareTaskWorkflow share-locks what decides the workflow a task of typeID (invalid: no
+// type) in the project follows: the type, then every workflow of the project, in the
+// order checkTaskTypeRemap takes them. A remap of the type or a default swap committed
+// meanwhile is then read, and one not yet committed waits for this transaction, so the
+// workflow read after this call holds until commit. A type deleted meanwhile is
+// errTaskTypeGone.
+func shareTaskWorkflow(ctx context.Context, q *store.Queries, projectID uuid.UUID, typeID uuid.NullUUID) error {
+	if typeID.Valid {
+		_, err := q.ShareTaskType(ctx, typeID.UUID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errTaskTypeGone
+		}
+		if err != nil {
+			return err
+		}
+	}
+	_, err := q.ShareProjectWorkflows(ctx, projectID)
+	return err
+}
+
+// destTaskType returns the type of projectID named like typeID (case-insensitive),
+// or NULL when typeID is NULL or the project has no such type.
+func destTaskType(ctx context.Context, q *store.Queries, typeID pgtype.UUID, projectID uuid.UUID) (pgtype.UUID, error) {
+	if !typeID.Valid {
+		return pgtype.UUID{}, nil
+	}
+	src, err := q.GetTaskType(ctx, typeID.Bytes)
+	if err != nil {
+		return pgtype.UUID{}, err
+	}
+	tt, err := q.GetTaskTypeByName(ctx, store.GetTaskTypeByNameParams{ProjectID: projectID, Name: src.Name})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pgtype.UUID{}, nil
+	}
+	if err != nil {
+		return pgtype.UUID{}, err
+	}
+	return pgtype.UUID{Bytes: tt.ID, Valid: true}, nil
+}
+
 // moveFailure maps a moveTaskTx error to the status and message the caller sees.
 func moveFailure(err error) (int, string) {
 	var wfErr *workflow.Error
@@ -2292,11 +2516,15 @@ func moveFailure(err error) (int, string) {
 	if errors.Is(err, errTaskGone) {
 		return http.StatusNotFound, "task not found"
 	}
+	if violatesConstraint(err, taskTypeFKey) || errors.Is(err, errTaskTypeGone) {
+		return http.StatusConflict, "task type was deleted"
+	}
 	return http.StatusInternalServerError, "failed to move task"
 }
 
 type movedTask struct {
 	row        store.MoveTaskRow
+	wf         workflow.Workflow // the workflow it follows in the destination
 	oldNumber  int32
 	oldStateID uuid.UUID
 	oldState   string
@@ -2319,29 +2547,24 @@ func (h *TaskHandler) moveTaskTx(ctx context.Context, task store.GetTaskByProjec
 		return 0, err
 	}
 
-	entry, err := destEntryState(ctx, q, dest.ID)
-	if err != nil {
-		return 0, err
-	}
-
-	// The destination's workflow holds moved tasks to the fields their new state requires.
-	checkRequired := func(row store.MoveTaskRow) error {
+	// Each moved task's workflow in the destination holds it to the fields its new state requires.
+	checkRequired := func(row store.MoveTaskRow, wf workflow.Workflow) error {
 		has, err := workflow.CurrentTaskFields(ctx, q, row.ID)
 		if err != nil {
 			return err
 		}
-		return workflow.CheckRequiredFields(ctx, q, dest.ID, row.StateID, has)
+		return workflow.CheckRequiredFields(ctx, q, wf, row.StateID, has)
 	}
 
-	parent, newState, err := h.moveOneWithinTx(ctx, q, task.ID, task.StateName, dest, entry, actorID)
+	parent, newState, wf, err := h.moveOneWithinTx(ctx, q, task.ID, task.StateName, task.TaskTypeID, dest, actorID)
 	if err != nil {
 		return 0, err
 	}
-	if err := checkRequired(parent); err != nil {
+	if err := checkRequired(parent, wf); err != nil {
 		return 0, err
 	}
 	newNumber := parent.TaskNumber
-	entered := []movedTask{{row: parent, oldNumber: task.TaskNumber, oldStateID: task.StateID, oldState: task.StateName, newState: newState}}
+	entered := []movedTask{{row: parent, wf: wf, oldNumber: task.TaskNumber, oldStateID: task.StateID, oldState: task.StateName, newState: newState}}
 
 	// Cascade the move to subtasks: children move with their parent, keeping the
 	// parent link (the parent's UUID is unchanged). Each child is renumbered in
@@ -2351,18 +2574,18 @@ func (h *TaskHandler) moveTaskTx(ctx context.Context, task store.GetTaskByProjec
 		return 0, err
 	}
 	for _, child := range children {
-		moved, newState, err := h.moveOneWithinTx(ctx, q, child.ID, child.StateName, dest, entry, actorID)
+		moved, newState, wf, err := h.moveOneWithinTx(ctx, q, child.ID, child.StateName, child.TaskTypeID, dest, actorID)
 		if err != nil {
 			return 0, err
 		}
-		if err := checkRequired(moved); err != nil {
+		if err := checkRequired(moved, wf); err != nil {
 			var wfErr *workflow.Error
 			if errors.As(err, &wfErr) {
 				return 0, &workflow.Error{Status: wfErr.Status, Message: "subtask " + task.ProjectKey + "-" + strconv.Itoa(int(child.TaskNumber)) + ": " + wfErr.Message}
 			}
 			return 0, err
 		}
-		entered = append(entered, movedTask{row: moved, oldNumber: child.TaskNumber, oldStateID: child.StateID, oldState: child.StateName, newState: newState})
+		entered = append(entered, movedTask{row: moved, wf: wf, oldNumber: child.TaskNumber, oldStateID: child.StateID, oldState: child.StateName, newState: newState})
 	}
 
 	feed := h.activityService.Feed(q)
@@ -2395,17 +2618,36 @@ func (h *TaskHandler) moveTaskTx(ctx context.Context, task store.GetTaskByProjec
 	feed.Notify()
 
 	for _, m := range entered {
-		h.applyWorkflowOnEnter(ctx, baseURL, dest.ID, dest.ProjectKey, m.row.ID, int(m.row.TaskNumber), m.row.Title, m.row.StateID, actorID)
-		h.applyWorkflowAutoAdvance(ctx, baseURL, dest.ID, dest.ProjectKey, m.row.ID, int(m.row.TaskNumber), m.row.Title, m.row.StateID, actorID)
+		h.applyWorkflowOnEnter(ctx, baseURL, m.wf, dest.ProjectKey, m.row.ID, int(m.row.TaskNumber), m.row.Title, m.row.StateID, actorID)
+		h.applyWorkflowAutoAdvance(ctx, baseURL, m.wf, dest.ID, dest.ProjectKey, m.row.ID, int(m.row.TaskNumber), m.row.Title, m.row.StateID, actorID)
 	}
 
 	return newNumber, nil
 }
 
 // moveOneWithinTx moves a single task to dest within an existing transaction:
-// lands it in entry (when set) or remaps its state by name, remaps labels and
-// drops cycle/module/blocker links. The task's parent_task_id is preserved.
-func (h *TaskHandler) moveOneWithinTx(ctx context.Context, q *store.Queries, taskID uuid.UUID, stateName string, dest store.Project, entry *store.ProjectState, actorID uuid.UUID) (store.MoveTaskRow, string, error) {
+// gives it dest's type of the same name as typeID (or none), lands it in the entry
+// state of the workflow that type follows when enforced (else remaps its state by
+// name), remaps labels and drops cycle/module/blocker links. The task's
+// parent_task_id is preserved. It returns the workflow the task follows in dest.
+func (h *TaskHandler) moveOneWithinTx(ctx context.Context, q *store.Queries, taskID uuid.UUID, stateName string, typeID pgtype.UUID, dest store.Project, actorID uuid.UUID) (store.MoveTaskRow, string, workflow.Workflow, error) {
+	destType, err := destTaskType(ctx, q, typeID, dest.ID)
+	if err != nil {
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
+	}
+	destTypeID := uuid.NullUUID{UUID: destType.Bytes, Valid: destType.Valid}
+	if err := shareTaskWorkflow(ctx, q, dest.ID, destTypeID); err != nil {
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
+	}
+	wf, err := workflow.ForType(ctx, q, dest.ID, destTypeID)
+	if err != nil {
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
+	}
+	entry, err := destEntryState(ctx, q, dest.ID, wf)
+	if err != nil {
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
+	}
+
 	var newStateID uuid.UUID
 	var newStateName string
 	if entry != nil {
@@ -2418,14 +2660,14 @@ func (h *TaskHandler) moveOneWithinTx(ctx context.Context, q *store.Queries, tas
 	} else {
 		def, err := q.GetDefaultProjectState(ctx, dest.ID)
 		if err != nil {
-			return store.MoveTaskRow{}, "", err
+			return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 		}
 		newStateID, newStateName = def.ID, def.Name
 	}
 
 	nextNumber, err := q.GetNextTaskNumber(ctx, dest.ID)
 	if err != nil {
-		return store.MoveTaskRow{}, "", err
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 	}
 
 	moved, err := q.MoveTask(ctx, store.MoveTaskParams{
@@ -2433,34 +2675,35 @@ func (h *TaskHandler) moveOneWithinTx(ctx context.Context, q *store.Queries, tas
 		ProjectID:  dest.ID,
 		TaskNumber: nextNumber,
 		StateID:    newStateID,
+		TaskTypeID: destType,
 	})
 	if err != nil {
-		return store.MoveTaskRow{}, "", err
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 	}
 
 	// Drop project-scoped cycle/module/blocker associations.
 	if err := q.DeleteTaskCycleLinks(ctx, taskID); err != nil {
-		return store.MoveTaskRow{}, "", err
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 	}
 	if err := q.DeleteTaskModuleLinks(ctx, taskID); err != nil {
-		return store.MoveTaskRow{}, "", err
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 	}
 	if err := q.DeleteTaskBlockerLinks(ctx, taskID); err != nil {
-		return store.MoveTaskRow{}, "", err
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 	}
 
 	// Remap labels by name: drop the source labels, re-add matching ones from
 	// the destination project. Unmatched labels are silently dropped.
 	labels, err := q.ListTaskLabels(ctx, taskID)
 	if err != nil {
-		return store.MoveTaskRow{}, "", err
+		return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 	}
 	for _, l := range labels {
 		if err := q.RemoveTaskLabel(ctx, store.RemoveTaskLabelParams{
 			TaskID:  taskID,
 			LabelID: l.LabelID,
 		}); err != nil {
-			return store.MoveTaskRow{}, "", err
+			return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 		}
 		destLabel, err := q.GetProjectLabelByProjectAndName(ctx, store.GetProjectLabelByProjectAndNameParams{
 			ProjectID: dest.ID,
@@ -2474,11 +2717,11 @@ func (h *TaskHandler) moveOneWithinTx(ctx context.Context, q *store.Queries, tas
 			LabelID: destLabel.ID,
 			AddedBy: actorID,
 		}); err != nil {
-			return store.MoveTaskRow{}, "", err
+			return store.MoveTaskRow{}, "", workflow.Workflow{}, err
 		}
 	}
 
-	return moved, newStateName, nil
+	return moved, newStateName, wf, nil
 }
 
 // MoveTask moves a single task to another project.
@@ -2549,6 +2792,10 @@ func (h *TaskHandler) MoveTask(c *echo.Context) error {
 	}
 	assignees := h.getTaskAssignees(ctx, task.ID)
 	labels := h.getTaskLabels(ctx, task.ID)
+	taskType, err := taskTypeOf(ctx, h.store, task.ID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task type")
+	}
 
 	return c.JSON(http.StatusOK, TaskResponse{
 		ID:               fullTask.ID,
@@ -2572,6 +2819,7 @@ func (h *TaskHandler) MoveTask(c *echo.Context) error {
 		CreatorAvatarURL: textToStringPtr(fullTask.CreatorAvatarUrl),
 		Assignees:        assignees,
 		Labels:           labels,
+		TaskType:         taskType,
 		SubtaskCount:     int(fullTask.SubtaskCount),
 		CommentCount:     int(fullTask.CommentCount),
 		CreatedAt:        fullTask.CreatedAt.Time,
@@ -2857,15 +3105,15 @@ func (h *TaskHandler) notifyAssigned(ctx context.Context, baseURL string, actorI
 	})
 }
 
-// applyWorkflowOnEnter runs the state's workflow actions (best-effort). They are
+// applyWorkflowOnEnter runs the state's actions in wf (best-effort). They are
 // logged with via=workflow; actorID stays as the user whose move triggered them.
-func (h *TaskHandler) applyWorkflowOnEnter(ctx context.Context, baseURL string, projectID uuid.UUID, projectKey string, taskID uuid.UUID, taskNum int, title string, stateID, actorID uuid.UUID) {
+func (h *TaskHandler) applyWorkflowOnEnter(ctx context.Context, baseURL string, wf workflow.Workflow, projectKey string, taskID uuid.UUID, taskNum int, title string, stateID, actorID uuid.UUID) {
 	ctx = auth.WithVia(ctx, auth.ViaWorkflow)
 	var added []uuid.UUID
 	err := inActivityTx(ctx, h.pool, h.activityService, func(q *store.Queries, feed *activity.Feed) error {
 		var removed []uuid.UUID
 		var err error
-		added, removed, err = workflow.ApplyOnEnter(ctx, q, projectID, taskID, stateID, actorID)
+		added, removed, err = workflow.ApplyOnEnter(ctx, q, wf, taskID, stateID, actorID)
 		if err != nil {
 			return err
 		}
@@ -2908,10 +3156,10 @@ func (h *TaskHandler) applyWorkflowOnEnter(ctx context.Context, baseURL string, 
 	}
 }
 
-// applyWorkflowAutoAdvance follows stateID's automatic transition (best-effort).
+// applyWorkflowAutoAdvance follows stateID's automatic transition in wf (best-effort).
 // The target's own automatic transition is not followed, so it moves one hop at most.
-func (h *TaskHandler) applyWorkflowAutoAdvance(ctx context.Context, baseURL string, projectID uuid.UUID, projectKey string, taskID uuid.UUID, taskNum int, title string, stateID, actorID uuid.UUID) {
-	to, ok, err := workflow.AutoAdvance(ctx, h.store, projectID, taskID, stateID)
+func (h *TaskHandler) applyWorkflowAutoAdvance(ctx context.Context, baseURL string, wf workflow.Workflow, projectID uuid.UUID, projectKey string, taskID uuid.UUID, taskNum int, title string, stateID, actorID uuid.UUID) {
+	to, ok, err := workflow.AutoAdvance(ctx, h.store, wf, taskID, stateID)
 	if err != nil || !ok {
 		return
 	}
@@ -2934,7 +3182,7 @@ func (h *TaskHandler) applyWorkflowAutoAdvance(ctx context.Context, baseURL stri
 		log.Printf("workflow: failed to auto-advance task %s: %v", taskID, err)
 		return
 	}
-	h.applyWorkflowOnEnter(ctx, baseURL, projectID, projectKey, taskID, taskNum, title, to, actorID)
+	h.applyWorkflowOnEnter(ctx, baseURL, wf, projectKey, taskID, taskNum, title, to, actorID)
 }
 
 func workflowHTTPError(err error) error {
@@ -2943,4 +3191,19 @@ func workflowHTTPError(err error) error {
 		return echo.NewHTTPError(wfErr.Status, wfErr.Message)
 	}
 	return echo.NewHTTPError(http.StatusInternalServerError, "failed to check workflow rules")
+}
+
+func taskTypeInfoPtr(m map[uuid.UUID]TaskTypeInfo, id uuid.UUID) *TaskTypeInfo {
+	if info, ok := m[id]; ok {
+		return &info
+	}
+	return nil
+}
+
+// taskTypeActivityValue is the old/new value of a task_type_changed entry; nil for no type.
+func taskTypeActivityValue(t *store.TaskType) any {
+	if t == nil {
+		return nil
+	}
+	return map[string]any{"task_type_id": t.ID.String(), "name": t.Name}
 }

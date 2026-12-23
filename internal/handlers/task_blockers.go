@@ -84,6 +84,10 @@ func (h *TaskHandler) ListTaskBlockers(c *echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load blocker assignees")
 	}
+	typesByTask, err := typesForTasks(ctx, h.store, ids)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to load task types")
+	}
 
 	out := TaskBlockersResponse{BlockedBy: []SubtaskResponse{}, Blocking: []SubtaskResponse{}}
 	for _, r := range rows {
@@ -107,6 +111,9 @@ func (h *TaskHandler) ListTaskBlockers(c *echo.Context) error {
 			CreatorLastName:  r.CreatorLastName,
 			CreatorAvatarURL: textToStringPtr(r.CreatorAvatarUrl),
 			Assignees:        assignees,
+		}
+		if info, ok := typesByTask[r.ID]; ok {
+			item.TaskType = &info
 		}
 		if r.IsBlockedBy {
 			out.BlockedBy = append(out.BlockedBy, item)

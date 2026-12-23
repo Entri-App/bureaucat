@@ -73,6 +73,7 @@ type task struct {
 	Title       string     `json:"title"`
 	Description *string    `json:"description"`
 	State       state      `json:"state"`
+	TaskType    *taskType  `json:"task_type"`
 	Priority    int32      `json:"priority"`
 	Estimate    *int32     `json:"estimate"`
 	StartDate   *time.Time `json:"start_date"`
@@ -88,6 +89,13 @@ type state struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Type string `json:"type,omitempty"`
+}
+
+// taskType is a task's type; changes carry no color, as the activity log has none.
+type taskType struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Color string `json:"color,omitempty"`
 }
 
 type label struct {
@@ -128,6 +136,7 @@ type activityValue struct {
 	Color      string `json:"color"`
 	CommentID  string `json:"comment_id"`
 	Content    string `json:"content"`
+	TaskTypeID string `json:"task_type_id"`
 }
 
 type outboxRow = store.ListReadyWebhookOutboxRow
@@ -194,6 +203,21 @@ func fold(rows []outboxRow) ([]*draft, error) {
 			}
 			changes[r.FieldName.String] = change
 
+		case activity.TaskTypeChanged:
+			if created {
+				continue
+			}
+			from, to, err := parseValues(before, after)
+			if err != nil {
+				return nil, err
+			}
+			changes := update(r).changes
+			change := fromTo{From: taskTypeRef(from), To: taskTypeRef(to)}
+			if prev, ok := changes["task_type"].(fromTo); ok {
+				change.From = prev.From
+			}
+			changes["task_type"] = change
+
 		case activity.AssigneeAdded, activity.AssigneeRemoved, activity.LabelAdded, activity.LabelRemoved:
 			if created {
 				continue
@@ -239,6 +263,14 @@ func parseValues(before, after []byte) (from, to activityValue, err error) {
 	}
 	to, err = parseValue(after)
 	return from, to, err
+}
+
+// taskTypeRef is the type a task_type_changed value names, or nil for no type.
+func taskTypeRef(v activityValue) any {
+	if v.TaskTypeID == "" {
+		return nil
+	}
+	return taskType{ID: v.TaskTypeID, Name: v.Name}
 }
 
 func rawOrNil(raw []byte) any {
@@ -428,6 +460,9 @@ func taskSnapshot(ctx context.Context, q store.Querier, taskID uuid.UUID, eventP
 	if t.ParentTaskNumber.Valid {
 		key := taskKey(t.ParentTaskNumber.Int32)
 		out.ParentKey = &key
+	}
+	if t.TaskTypeID.Valid {
+		out.TaskType = &taskType{ID: uuid.UUID(t.TaskTypeID.Bytes).String(), Name: t.TaskTypeName.String, Color: t.TaskTypeColor.String}
 	}
 	for _, a := range assignees {
 		out.Assignees = append(out.Assignees, person{ID: a.UserID, Username: a.Username, Name: fullName(a.FirstName, a.LastName, a.Username)})

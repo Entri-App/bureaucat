@@ -38,6 +38,14 @@ const emit = defineEmits<{ updated: [] }>();
 const { getAuthHeader, user } = useAuth();
 const { updateTask } = useTasks();
 const { currentProject } = useProjects();
+const { types: taskTypes, listTaskTypes } = useTaskTypes();
+watch(
+  () => props.projectKey,
+  (key) => {
+    if (key) listTaskTypes(key);
+  },
+  { immediate: true }
+);
 
 // Cycle/module membership is member-writable, matching the task detail page.
 const canEditRelations = computed(
@@ -168,7 +176,16 @@ async function saveDescription() {
   }
 }
 
-// --- State & Priority ---
+// --- Type, State & Priority ---
+// The type row shows once the project has types, or while the task still has one.
+const showTaskType = computed(
+  () => (taskTypes[props.projectKey]?.length ?? 0) > 0 || !!task.value?.task_type
+);
+function onTypeUpdated(updated: Task) {
+  task.value = updated;
+  emit("updated");
+}
+
 async function handleStateChange(stateId: string) {
   if (stateId === task.value?.state_id) return;
   await patchTask({ state_id: stateId }, "State updated");
@@ -584,6 +601,19 @@ onDataChanged(() => {
 
         <!-- Properties grid -->
         <div class="grid gap-x-6 gap-y-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
+          <!-- Type -->
+          <div v-if="showTaskType" class="flex items-center justify-between gap-2">
+            <p class="text-xs text-muted-foreground">Type</p>
+            <TaskTypeField
+              :project-key="projectKey"
+              :task="task"
+              :states="states"
+              :disabled="!isMember || updating || states.length === 0"
+              dense
+              @updated="onTypeUpdated"
+            />
+          </div>
+
           <!-- State -->
           <div class="flex items-center justify-between gap-2">
             <p class="text-xs text-muted-foreground">State</p>

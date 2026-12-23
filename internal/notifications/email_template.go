@@ -43,6 +43,7 @@ var activityLabels = map[string]string{
 	"auto_close_blocked": "could not auto-close the task",
 	"link_added":         "added a link",
 	"link_removed":       "removed a link",
+	"task_type_changed":  "changed the task type",
 }
 
 // Mirrors PRIORITY_LABELS in web/app/types/task.ts.
